@@ -377,6 +377,7 @@ async function handleWebhookCapture(
     <a class="btn" href="${inspectorUrl}">View in Inspector</a>
     <p class="hint">Tip: Keep the inspector open to see requests stream in real-time</p>
   </div>
+  <script async src="/7e3bd9cfded7.js"></script>
 </body>
 </html>`;
     return new Response(html, {
