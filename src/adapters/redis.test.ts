@@ -258,5 +258,21 @@ describe("RedisAdapter", async () => {
     const created = await adapter.createEndpoint("redisep10", null);
     expect(created.id).toBe("redisep10");
     expect(await adapter.getRequests("redisep10")).toHaveLength(0);
+
+    // Complete legacy public hash lacking generation quarantines ambiguous legacy captures on first read
+    await rawRedis.hset("endpoint:redisep11", {
+      id: "redisep11",
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      password_hash: "",
+    });
+    await rawRedis.zadd(
+      "requests:redisep11",
+      1,
+      JSON.stringify({ id: 1, endpoint_id: "redisep11", method: "POST", headers: "{}", body: "ambiguous-legacy", truncated: 0, query: null, created_at: new Date().toISOString(), path: "/redisep11", ip: null })
+    );
+    const upgraded = await adapter.getEndpoint("redisep11");
+    expect(upgraded?.generation).toBeTruthy();
+    expect(await adapter.getRequestIds("redisep11", 100, upgraded!.generation)).toEqual([]);
   });
 });

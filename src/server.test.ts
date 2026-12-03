@@ -906,18 +906,43 @@ describe("security hardening", () => {
     }
   });
 
-  it("reclaims expired SSE streams and frees subscriber slots", async () => {
+  it("reclaims expired SSE streams only after confirming expiry in shared storage", async () => {
     const { endpoint } = await __test.createEndpoint();
     const gen = endpoint.generation ?? endpoint.created_at;
     const pastExpiry = Date.now() - 1000;
     const stream = __test.handleSse(endpoint.id, gen, 4096, 16384, 30, "198.51.100.1", pastExpiry);
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
 
-    __test.reclaimExpiredGenerations(Date.now());
+    // Endpoint is still live in storage -> stale local deadline must refresh rather than close the stream
+    await __test.reclaimExpiredGenerations(Date.now());
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+
+    // Once actually deleted/expired in storage, reclaim closes the stream and frees its slot
+    await __test.deleteEndpoint(endpoint.id);
+    const stream2 = __test.handleSse(endpoint.id, gen, 4096, 16384, 30, "198.51.100.2", pastExpiry);
+    await __test.reclaimExpiredGenerations(Date.now());
     await new Promise((r) => setTimeout(r, 60));
     expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
     expect(__test.getTotalSubscribers()).toBe(0);
     await stream.body?.cancel().catch(() => {});
+    await stream2.body?.cancel().catch(() => {});
+  });
+
+  it("enforces x-endpoint-generation precondition on inspector DELETE mutations", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    await appRequest(`/${endpoint.id}`, { method: "POST", body: "keep" });
+
+    const staleDelete = await appRequest(`/api/endpoints/${endpoint.id}`, {
+      method: "DELETE",
+      headers: { "x-endpoint-generation": "wrong-generation" },
+    });
+    expect(staleDelete.status).toBe(404);
+
+    const validDelete = await appRequest(`/api/endpoints/${endpoint.id}`, {
+      method: "DELETE",
+      headers: { "x-endpoint-generation": endpoint.generation ?? endpoint.created_at },
+    });
+    expect(validDelete.status).toBe(200);
   });
 
   it("fetches a single captured request by ID with access-key enforcement and no-store caching", async () => {
@@ -1048,8 +1073,8 @@ describe("security hardening", () => {
     const gen = endpoint.generation ?? endpoint.created_at;
     // 512-byte budget reserves 128 bytes for terminal event (normal limit = 384 bytes)
     const sseRes = __test.handleSse(endpoint.id, gen, 512, 512, 100);
-    // Fill near the 384-byte normal limit (ready is 24 bytes; add 340 bytes -> 364 bytes)
-    __test.broadcast(endpoint.id, gen, { type: "request", payload: "z".repeat(300) });
+    // Fill near the 384-byte normal limit (ready with generation is ~75 bytes; add ~290 bytes -> ~365 bytes)
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "z".repeat(250) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
 
     // Terminal event uses reserved headroom and delivers cleanly without aborting
@@ -1072,8 +1097,8 @@ describe("security hardening", () => {
     const gen = endpoint.generation ?? endpoint.created_at;
     // 5 subscribers * 128B reserve = 640B reserved out of 2048B global cap (normal global limit = 1408B; old flat reserve was 1920B)
     const streams = Array.from({ length: 5 }, () => __test.handleSse(endpoint.id, gen, 1024, 2048, 200));
-    // Fill each subscriber with ~240B -> 5 * 264B = ~1320B total (safely below 1408B)
-    __test.broadcast(endpoint.id, gen, { type: "request", payload: "q".repeat(200) });
+    // Fill each subscriber with ~190B (ready ~75B + event ~190B = ~265B * 5 = ~1325B, safely below 1408B)
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "q".repeat(150) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(5);
     expect(__test.getTotalSseBufferedBytes()).toBeGreaterThan(1200);
     expect(__test.getTotalSseBufferedBytes()).toBeLessThanOrEqual(1408);
@@ -1159,13 +1184,13 @@ describe("security hardening", () => {
   it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {
     const { endpoint } = await __test.createEndpoint();
     const gen = endpoint.generation ?? endpoint.created_at;
-    // Stream 1 buffers ~95 bytes of a 200-byte global budget (100B reserved -> 100B normal limit)
-    const stream1 = __test.handleSse(endpoint.id, gen, 1024, 200);
-    __test.broadcast(endpoint.id, gen, { type: "request", payload: "a".repeat(35) });
+    // Stream 1 buffers ~140 bytes of a 300-byte global budget (150B reserved -> 150B normal limit)
+    const stream1 = __test.handleSse(endpoint.id, gen, 1024, 300);
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "a".repeat(25) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
 
     // Stream 2's initial ready event pushes total buffered bytes over effective global limit -> aborts immediately
-    const stream2 = __test.handleSse(endpoint.id, gen, 1024, 200);
+    const stream2 = __test.handleSse(endpoint.id, gen, 1024, 300);
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
     const reader2 = stream2.body!.getReader();
     await expect(reader2.read()).rejects.toThrow("SSE buffer limit exceeded");

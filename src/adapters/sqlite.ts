@@ -14,6 +14,7 @@ export class SqliteAdapter implements StorageAdapter {
     this.db = new Database(dbPath, { create: true });
     this.db.run("PRAGMA journal_mode = WAL;");
     this.db.run("PRAGMA foreign_keys = ON;");
+    this.db.run("PRAGMA busy_timeout = 5000;");
     this.db.run(
       `CREATE TABLE IF NOT EXISTS endpoints (
         id TEXT PRIMARY KEY,
@@ -45,19 +46,50 @@ export class SqliteAdapter implements StorageAdapter {
         created_at TEXT NOT NULL,
         path TEXT NOT NULL,
         ip TEXT,
+        generation TEXT,
         FOREIGN KEY(endpoint_id) REFERENCES endpoints(id) ON DELETE CASCADE
       );`
     );
+    try {
+      this.db.run("ALTER TABLE requests ADD COLUMN generation TEXT");
+    } catch {
+      // Column already exists
+    }
     this.db.run("CREATE INDEX IF NOT EXISTS idx_requests_endpoint ON requests(endpoint_id);");
-    // Purge legacy orphaned requests and captures predating a recreated endpoint's creation timestamp
-    this.db.run(
-      `DELETE FROM requests
-       WHERE endpoint_id NOT IN (SELECT id FROM endpoints)
-          OR EXISTS (
-            SELECT 1 FROM endpoints e
-            WHERE e.id = requests.endpoint_id AND requests.created_at < e.created_at
-          );`
-    );
+
+    // One-time upgrade migration for legacy rows lacking generation provenance:
+    // - Delete orphaned requests with no parent endpoint.
+    // - Delete legacy unverified requests (generation IS NULL) on legacy public endpoints
+    //   (endpoints.generation IS NULL AND password_hash IS NULL) or predating endpoint creation,
+    //   so legacy protected captures cannot survive on public replacements.
+    // - Backfill generation on legacy endpoints so future restarts never re-trigger this heuristic.
+    const migrateLegacy = this.db.transaction(() => {
+      this.db.run("DELETE FROM requests WHERE endpoint_id NOT IN (SELECT id FROM endpoints);");
+      this.db.run(
+        `DELETE FROM requests
+         WHERE generation IS NULL
+           AND EXISTS (
+             SELECT 1 FROM endpoints e
+             WHERE e.id = requests.endpoint_id
+               AND (
+                 requests.created_at < e.created_at
+                 OR (e.generation IS NULL AND e.password_hash IS NULL)
+               )
+           );`
+      );
+      const legacyEndpoints = this.db
+        .prepare<{ id: string }, []>("SELECT id FROM endpoints WHERE generation IS NULL")
+        .all();
+      for (const ep of legacyEndpoints) {
+        const gen = crypto.randomUUID();
+        this.db.run("UPDATE endpoints SET generation = ? WHERE id = ?", [gen, ep.id]);
+        this.db.run("UPDATE requests SET generation = ? WHERE endpoint_id = ? AND generation IS NULL", [
+          gen,
+          ep.id,
+        ]);
+      }
+    });
+    migrateLegacy.immediate();
   }
 
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
@@ -86,7 +118,7 @@ export class SqliteAdapter implements StorageAdapter {
         [id, isoNow, expiresAt.toISOString(), passwordHash, generation]
       );
     });
-    createTx();
+    createTx.immediate();
     return (await this.getEndpoint(id))!;
   }
 
@@ -121,7 +153,7 @@ export class SqliteAdapter implements StorageAdapter {
       this.db.run("DELETE FROM requests WHERE endpoint_id = ?", [id]);
       this.db.run("DELETE FROM endpoints WHERE id = ?", [id]);
     });
-    deleteTx();
+    deleteTx.immediate();
   }
 
   async cleanupExpired(): Promise<void> {
@@ -139,8 +171,8 @@ export class SqliteAdapter implements StorageAdapter {
         this.assertGeneration(data.endpoint_id, data.expected_generation);
       }
       const stmt = this.db.prepare(
-        `INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip, generation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       let insertedId: number;
       try {
@@ -153,7 +185,8 @@ export class SqliteAdapter implements StorageAdapter {
           data.query,
           data.created_at,
           data.path,
-          data.ip
+          data.ip,
+          data.expected_generation ?? null
         );
         insertedId = Number(result.lastInsertRowid);
       } catch (error) {
@@ -180,7 +213,7 @@ export class SqliteAdapter implements StorageAdapter {
       return insertedId;
     });
 
-    const id = insertTx();
+    const id = insertTx.immediate();
     return {
       id,
       endpoint_id: data.endpoint_id,
@@ -206,6 +239,21 @@ export class SqliteAdapter implements StorageAdapter {
         `SELECT * FROM requests WHERE endpoint_id = ? ORDER BY id DESC LIMIT ?`
       );
       return stmt.all(endpointId, limit) as RequestRecord[];
+    });
+    return readTx();
+  }
+
+  async getRequestIds(
+    endpointId: string,
+    limit = 100,
+    expectedGeneration?: string
+  ): Promise<number[]> {
+    const readTx = this.db.transaction(() => {
+      this.assertGeneration(endpointId, expectedGeneration);
+      const stmt = this.db.prepare<{ id: number }, [string, number]>(
+        `SELECT id FROM requests WHERE endpoint_id = ? ORDER BY id DESC LIMIT ?`
+      );
+      return stmt.all(endpointId, limit).map((row) => row.id);
     });
     return readTx();
   }
@@ -238,7 +286,7 @@ export class SqliteAdapter implements StorageAdapter {
       );
       return Number(result.changes) > 0;
     });
-    return deleteTx();
+    return deleteTx.immediate();
   }
 
   async clearRequests(
@@ -256,7 +304,7 @@ export class SqliteAdapter implements StorageAdapter {
       const result = this.db.prepare("DELETE FROM requests WHERE endpoint_id = ?").run(endpointId);
       return { deleted: Number(result.changes ?? 0), clearedUpToId };
     });
-    return clearTx();
+    return clearTx.immediate();
   }
 
   async deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number> {

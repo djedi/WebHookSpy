@@ -138,7 +138,7 @@ describe("SqliteAdapter", () => {
         await migrated.createEndpoint("legacy01", null);
         expect((await migrated.getRequests("legacy01")).length).toBe(0);
 
-        // Also simulate a legacy DB where the replacement public endpoint ALREADY existed before upgrade
+        // Also simulate a legacy DB where a public replacement endpoint ALREADY existed before upgrade
         const rawDb2 = new Database(legacyDbPath, { create: true });
         rawDb2.run("PRAGMA foreign_keys = OFF;");
         const oldTime = "2026-01-01T00:00:00.000Z";
@@ -154,14 +154,27 @@ describe("SqliteAdapter", () => {
         );
         rawDb2.run(
           "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          ["legacy02", "POST", "{}", "new-public-capture", 0, null, newTime, "/legacy02", "127.0.0.1"]
+          ["legacy02", "POST", "{}", "ambiguous-legacy-capture", 0, null, newTime, "/legacy02", "127.0.0.1"]
         );
         rawDb2.close();
 
+        // Upgrade quarantines ambiguous legacy captures on legacy public endpoints and backfills generation
         const migrated2 = new SqliteAdapter(legacyDbPath);
-        const remaining = await migrated2.getRequests("legacy02");
-        expect(remaining).toHaveLength(1);
-        expect(remaining[0].body).toBe("new-public-capture");
+        expect(await migrated2.getRequests("legacy02")).toHaveLength(0);
+        const upgradedEp = await migrated2.getEndpoint("legacy02");
+        expect(upgradedEp?.generation).toBeTruthy();
+
+        // Subsequent generation-checked captures survive restarts even if created_at precedes endpoint timestamp (clock skew)
+        await migrated2.saveRequest({
+          ...makeRequestData("legacy02"),
+          created_at: oldTime,
+          body: "verified-after-upgrade",
+          expected_generation: upgradedEp!.generation,
+        });
+        const reopened = new SqliteAdapter(legacyDbPath);
+        const survived = await reopened.getRequests("legacy02");
+        expect(survived).toHaveLength(1);
+        expect(survived[0].body).toBe("verified-after-upgrade");
       } finally {
         fs.rmSync(legacyDir, { recursive: true, force: true });
       }

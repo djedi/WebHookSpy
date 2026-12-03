@@ -129,6 +129,29 @@ end
 return {count, maxId}
 `;
 
+const GET_ENDPOINT_AND_UPGRADE_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return nil
+end
+local id = redis.call('HGET', KEYS[1], 'id')
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not id or id == '' or not created or created == '' then
+  return nil
+end
+local expires = redis.call('HGET', KEYS[1], 'expires_at') or ''
+local pw = redis.call('HGET', KEYS[1], 'password_hash') or ''
+local gen = redis.call('HGET', KEYS[1], 'generation') or ''
+if gen == '' then
+  -- Legacy pre-upgrade endpoint hash: stamp a generation and quarantine ambiguous legacy captures on public endpoints
+  gen = ARGV[1]
+  redis.call('HSET', KEYS[1], 'generation', gen)
+  if pw == '' then
+    redis.call('DEL', KEYS[2])
+  end
+end
+return { id, created, expires, pw, gen }
+`;
+
 const GET_REQUESTS_LUA = `
 local created = redis.call('HGET', KEYS[1], 'created_at')
 if not created then
@@ -142,6 +165,26 @@ if ARGV[1] ~= '' and gen ~= ARGV[1] then
   return nil
 end
 return redis.call('ZREVRANGE', KEYS[2], 0, tonumber(ARGV[2]) - 1)
+`;
+
+const GET_REQUEST_IDS_LUA = `
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
+  return nil
+end
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
+  return nil
+end
+local raw = redis.call('ZREVRANGE', KEYS[2], 0, tonumber(ARGV[2]) - 1, 'WITHSCORES')
+local ids = {}
+for i = 2, #raw, 2 do
+  ids[#ids + 1] = tonumber(raw[i])
+end
+return ids
 `;
 
 const GET_REQUEST_LUA = `
@@ -168,14 +211,20 @@ export class RedisAdapter implements StorageAdapter {
   }
 
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
-    const data = await this.redis.hgetall(endpointKey(id));
-    if (!data || !data.id || !data.created_at) return undefined;
+    const result = (await this.redis.eval(
+      GET_ENDPOINT_AND_UPGRADE_LUA,
+      2,
+      endpointKey(id),
+      requestsKey(id),
+      crypto.randomUUID()
+    )) as [string, string, string, string, string] | null;
+    if (!result) return undefined;
     return {
-      id: data.id,
-      created_at: data.created_at,
-      expires_at: data.expires_at,
-      password_hash: data.password_hash || null,
-      generation: data.generation || data.created_at,
+      id: result[0],
+      created_at: result[1],
+      expires_at: result[2],
+      password_hash: result[3] || null,
+      generation: result[4],
     };
   }
 
@@ -304,6 +353,25 @@ export class RedisAdapter implements StorageAdapter {
       throw new EndpointMissingError(endpointId);
     }
     return items.map((item) => JSON.parse(item) as RequestRecord);
+  }
+
+  async getRequestIds(
+    endpointId: string,
+    limit = 100,
+    expectedGeneration?: string
+  ): Promise<number[]> {
+    const ids = (await this.redis.eval(
+      GET_REQUEST_IDS_LUA,
+      2,
+      endpointKey(endpointId),
+      requestsKey(endpointId),
+      expectedGeneration ?? "",
+      String(limit)
+    )) as number[] | null;
+    if (ids === null) {
+      throw new EndpointMissingError(endpointId);
+    }
+    return ids.map((id) => Number(id));
   }
 
   async getRequest(

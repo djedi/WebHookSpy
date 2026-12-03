@@ -499,20 +499,36 @@ function mapRequest(row: RequestRecord): SerializableRequest {
   };
 }
 
-function reclaimExpiredGenerations(now = Date.now()): void {
-  for (const [genKey, expiresAt] of generationExpiry) {
-    if (now >= expiresAt) {
+async function reclaimExpiredGenerations(now = Date.now()): Promise<void> {
+  for (const [genKey] of Array.from(generationExpiry)) {
+    const sepIdx = genKey.indexOf(":");
+    if (sepIdx <= 0) {
       generationExpiry.delete(genKey);
-      clearedUpToId.delete(genKey);
-      invalidateVerifiedKeyCacheForGeneration(genKey);
-      const sepIdx = genKey.indexOf(":");
-      if (sepIdx > 0) {
-        const endpointId = genKey.slice(0, sepIdx);
-        const generation = genKey.slice(sepIdx + 1);
-        broadcast(endpointId, generation, { type: "endpoint_deleted" }, true);
-        closeSubscribers(endpointId, generation);
-      }
+      continue;
     }
+    const endpointId = genKey.slice(0, sepIdx);
+    const generation = genKey.slice(sepIdx + 1);
+
+    // Revalidate against shared storage so both expiry and cross-replica deletions are detected accurately
+    try {
+      const current = await storage.getEndpoint(endpointId);
+      if (current && (current.generation ?? current.created_at) === generation) {
+        const refreshedExpiry = Date.parse(current.expires_at);
+        if (!Number.isNaN(refreshedExpiry) && refreshedExpiry > now) {
+          generationExpiry.set(genKey, refreshedExpiry);
+          continue;
+        }
+      }
+    } catch {
+      // Transient storage error — retry on next cleanup tick rather than falsely closing active streams
+      continue;
+    }
+
+    generationExpiry.delete(genKey);
+    clearedUpToId.delete(genKey);
+    invalidateVerifiedKeyCacheForGeneration(genKey);
+    broadcast(endpointId, generation, { type: "endpoint_deleted" }, true);
+    closeSubscribers(endpointId, generation);
   }
 }
 
@@ -520,7 +536,9 @@ function maybeCleanupExpired(): void {
   const now = Date.now();
   if (now - lastCleanup < 60_000) return;
   lastCleanup = now;
-  reclaimExpiredGenerations(now);
+  reclaimExpiredGenerations(now).catch((error) => {
+    console.error("Failed to reclaim expired SSE generations", error);
+  });
   storage.cleanupExpired().catch((error) => {
     console.error("Failed to clean up expired storage records", error);
   });
@@ -643,7 +661,9 @@ const cleanupTimer = setInterval(() => {
   for (const [digest, entry] of verifiedKeyCache) {
     if (now >= entry.expiresAt) verifiedKeyCache.delete(digest);
   }
-  reclaimExpiredGenerations(now);
+  reclaimExpiredGenerations(now).catch((error) => {
+    console.error("Failed to reclaim expired SSE generations", error);
+  });
 }, 60_000);
 cleanupTimer.unref();
 
@@ -1033,7 +1053,7 @@ function handleSse(
           getQueuedBytes,
         };
         addSubscriber(endpointId, generation, subscriber);
-        send(`event: ready\ndata: {}\n\n`);
+        send(`event: ready\ndata: ${JSON.stringify({ generation })}\n\n`);
         if (!closed) {
           heartbeat = setInterval(() => {
             send(":keep-alive\n\n");
@@ -1274,6 +1294,7 @@ export function createApp() {
         }
         return {
           id: endpoint.id,
+          generation,
           createdAt: endpoint.created_at,
           expiresAt: endpoint.expires_at,
           requests: rows.map(mapRequest),
@@ -1514,6 +1535,11 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
+        const expectedGenHeader = headers["x-endpoint-generation"];
+        if (expectedGenHeader && expectedGenHeader !== generation) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
         const requestId = Number(params.requestId);
         let requestRow: RequestRecord | undefined;
         try {
@@ -1578,9 +1604,9 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
-        let rows: RequestRecord[];
+        let ids: number[];
         try {
-          rows = await storage.getRequests(endpoint.id, 100, generation);
+          ids = await storage.getRequestIds(endpoint.id, 100, generation);
         } catch (error) {
           if (error instanceof EndpointMissingError) {
             set.status = 404;
@@ -1592,7 +1618,7 @@ export function createApp() {
         set.headers["Cache-Control"] = "no-store";
         return {
           generation,
-          ids: rows.map((r) => r.id),
+          ids,
         };
       },
       {
@@ -1750,6 +1776,11 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
+        const expectedGenHeader = headers["x-endpoint-generation"];
+        if (expectedGenHeader && expectedGenHeader !== generation) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
         const requestId = Number(params.requestId);
         let removed: boolean;
         try {
@@ -1817,6 +1848,11 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
+        const expectedGenHeader = headers["x-endpoint-generation"];
+        if (expectedGenHeader && expectedGenHeader !== generation) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
         const genKey = subscriberKey(endpoint.id, generation);
         let clearResult: { deleted: number; clearedUpToId: number };
         try {
@@ -1891,6 +1927,11 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
+        const expectedGenHeader = headers["x-endpoint-generation"];
+        if (expectedGenHeader && expectedGenHeader !== generation) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
         const genKey = subscriberKey(endpoint.id, generation);
         deletedGenerations.set(genKey, Date.now() + 5_000);
         try {

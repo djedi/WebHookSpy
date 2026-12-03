@@ -8,7 +8,6 @@ noindex: true
 <section
   class="space-y-6"
   x-data="endpointViewer()"
-  x-init="init()"
 >
   <!-- Access Key Prompt (for protected endpoints) -->
   <template x-if="needsAuth">
@@ -453,6 +452,9 @@ noindex: true
       hasConnectedOnce: false,
       connectionSeq: 0,
       activeGeneration: null,
+      reconciling: false,
+      reconcileBuffer: [],
+      reconcileTimer: null,
       urlCopied: false,
       isProtected: false,
       needsAuth: false,
@@ -478,6 +480,13 @@ noindex: true
       authHeaders(key = this.accessKey) {
         return key ? { "x-access-key": key } : {};
       },
+      mutationHeaders() {
+        const headers = this.authHeaders();
+        if (this.activeGeneration) {
+          headers["x-endpoint-generation"] = this.activeGeneration;
+        }
+        return headers;
+      },
       async init() {
         if (!this.endpointId) {
           this.error = "Missing endpoint id.";
@@ -492,6 +501,9 @@ noindex: true
         }
         if (this.initialPayload) {
           this.endpointDeleted = false;
+          if (this.initialPayload.generation) {
+            this.activeGeneration = this.initialPayload.generation;
+          }
           this.requests = this.initialPayload.requests || [];
           this.selectedRequest = this.requests[0] || null;
           this.initialPayload = null;
@@ -567,6 +579,9 @@ noindex: true
           localStorage.setItem(`webhookspy-key-${this.endpointId}`, this.accessKey);
           this.needsAuth = false;
           this.endpointDeleted = false;
+          if (payload.generation) {
+            this.activeGeneration = payload.generation;
+          }
           this.requests = payload.requests || [];
           this.selectedRequest = this.requests[0] || null;
           this.loading = false;
@@ -586,6 +601,9 @@ noindex: true
             throw new Error("Endpoint not found or expired.");
           }
           const payload = await response.json();
+          if (payload.generation) {
+            this.activeGeneration = payload.generation;
+          }
           this.requests = payload.requests || [];
           this.selectedRequest = this.requests[0] || null;
         } catch (error) {
@@ -597,57 +615,45 @@ noindex: true
       subscribe() {
         if (this.endpointDeleted) return;
         if (this.stream) this.stream.close();
+        if (this.reconcileTimer) {
+          clearTimeout(this.reconcileTimer);
+          this.reconcileTimer = null;
+        }
+        this.reconciling = false;
+        this.reconcileBuffer = [];
         const connSeq = ++this.connectionSeq;
         this.stream = new EventSource(`/api/endpoints/${this.endpointId}/stream${this.authQueryString()}`);
-        this.stream.addEventListener("ready", () => {
+        this.stream.addEventListener("ready", (event) => {
           if (connSeq !== this.connectionSeq || this.endpointDeleted) return;
+          try {
+            const readyData = event.data ? JSON.parse(event.data) : null;
+            if (readyData?.generation) {
+              if (this.activeGeneration && readyData.generation !== this.activeGeneration) {
+                this.markEndpointDeleted();
+                return;
+              }
+              this.activeGeneration = readyData.generation;
+            }
+          } catch {
+            // Ignore malformed ready payload
+          }
           if (this.hasConnectedOnce) {
             this.reconcileAfterReconnect(connSeq);
           }
           this.hasConnectedOnce = true;
         });
         this.stream.onmessage = (event) => {
+          if (connSeq !== this.connectionSeq || this.endpointDeleted) return;
           const payload = JSON.parse(event.data);
-          if (payload.type === "request") {
-            if (!payload.request) return;
-            this.mergeCapturedRequests([payload.request]);
-          } else if (payload.type === "request_available") {
-            if (payload.requestId == null) return;
-            const reqId = payload.requestId;
-            if (
-              reqId > this.clearedUpToId &&
-              !this.deletedRequestIds.has(reqId) &&
-              !this.requests.some((r) => r.id === reqId) &&
-              !this.pendingRequestIds.includes(reqId)
-            ) {
-              this.pendingRequestIds.push(reqId);
-              // Keep only the newest 100 pending IDs so aged-out captures are discarded
-              if (this.pendingRequestIds.length > 100) {
-                this.pendingRequestIds.sort((a, b) => a - b);
-                const dropped = this.pendingRequestIds.splice(0, this.pendingRequestIds.length - 100);
-                for (const oldId of dropped) this.pendingRetries.delete(oldId);
-              }
-              // Set coalesce deadline once on the first arrival so continuous events never starve catch-up
-              if (this.pendingCoalesceDeadline === 0) {
-                this.pendingCoalesceDeadline = Date.now() + 2500;
-              }
-              this.ensurePendingTimer();
-            }
-          } else if (payload.type === "request_deleted") {
-            if (payload.requestId == null) return;
-            this.deletedRequestIds.add(payload.requestId);
-            this.pendingRequestIds = this.pendingRequestIds.filter((id) => id !== payload.requestId);
-            this.pendingRetries.delete(payload.requestId);
-            this.requests = this.requests.filter((request) => request.id !== payload.requestId);
-            if (this.selectedRequest?.id === payload.requestId) {
-              this.selectedRequest = this.requests[0] || null;
-            }
-          } else if (payload.type === "requests_cleared") {
-            const cutoff = typeof payload.clearedUpToId === "number" ? payload.clearedUpToId : 0;
-            this.applyClearedWatermark(cutoff);
-          } else if (payload.type === "endpoint_deleted") {
+          if (payload.type === "endpoint_deleted") {
             this.markEndpointDeleted();
+            return;
           }
+          if (this.reconciling) {
+            this.reconcileBuffer.push(payload);
+            return;
+          }
+          this.applySseEvent(payload);
         };
         this.stream.onerror = async () => {
           if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
@@ -669,10 +675,56 @@ noindex: true
           }, 1500);
         };
       },
+      applySseEvent(payload) {
+        if (payload.type === "request") {
+          if (!payload.request) return;
+          this.mergeCapturedRequests([payload.request]);
+        } else if (payload.type === "request_available") {
+          if (payload.requestId == null) return;
+          const reqId = payload.requestId;
+          if (
+            reqId > this.clearedUpToId &&
+            !this.deletedRequestIds.has(reqId) &&
+            !this.requests.some((r) => r.id === reqId) &&
+            !this.pendingRequestIds.includes(reqId)
+          ) {
+            this.pendingRequestIds.push(reqId);
+            // Keep only the newest 100 pending IDs so aged-out captures are discarded
+            if (this.pendingRequestIds.length > 100) {
+              this.pendingRequestIds.sort((a, b) => a - b);
+              const dropped = this.pendingRequestIds.splice(0, this.pendingRequestIds.length - 100);
+              for (const oldId of dropped) this.pendingRetries.delete(oldId);
+            }
+            // Set coalesce deadline once on the first arrival so continuous events never starve catch-up
+            if (this.pendingCoalesceDeadline === 0) {
+              this.pendingCoalesceDeadline = Date.now() + 2500;
+            }
+            this.ensurePendingTimer();
+          }
+        } else if (payload.type === "request_deleted") {
+          if (payload.requestId == null) return;
+          this.deletedRequestIds.add(payload.requestId);
+          this.pendingRequestIds = this.pendingRequestIds.filter((id) => id !== payload.requestId);
+          this.pendingRetries.delete(payload.requestId);
+          this.requests = this.requests.filter((request) => request.id !== payload.requestId);
+          if (this.selectedRequest?.id === payload.requestId) {
+            this.selectedRequest = this.requests[0] || null;
+          }
+        } else if (payload.type === "requests_cleared") {
+          const cutoff = typeof payload.clearedUpToId === "number" ? payload.clearedUpToId : 0;
+          this.applyClearedWatermark(cutoff);
+        }
+      },
       markEndpointDeleted() {
         this.endpointDeleted = true;
         this.connectionSeq++;
         this.clearGeneration++;
+        this.reconciling = false;
+        this.reconcileBuffer = [];
+        if (this.reconcileTimer) {
+          clearTimeout(this.reconcileTimer);
+          this.reconcileTimer = null;
+        }
         this.resetPendingQueue();
         this.deletedRequestIds.clear();
         this.requests = [];
@@ -699,7 +751,23 @@ noindex: true
           this.selectedRequest = this.requests[0] || null;
         }
       },
-      async reconcileAfterReconnect(connSeq) {
+      async reconcileAfterReconnect(connSeq, attempt = 0) {
+        if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
+        this.reconciling = true;
+        const scheduleRetry = (delayMs) => {
+          if (attempt >= 3 || this.endpointDeleted || connSeq !== this.connectionSeq) {
+            const buffered = this.reconcileBuffer.splice(0);
+            this.reconciling = false;
+            for (const ev of buffered) this.applySseEvent(ev);
+            return;
+          }
+          if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+          this.reconcileTimer = setTimeout(() => {
+            this.reconcileTimer = null;
+            this.reconcileAfterReconnect(connSeq, attempt + 1);
+          }, delayMs);
+        };
+
         try {
           const response = await fetch(`/api/endpoints/${this.endpointId}/request-ids`, {
             headers: this.authHeaders(),
@@ -709,7 +777,17 @@ noindex: true
             this.markEndpointDeleted();
             return;
           }
-          if (!response.ok) return;
+          if (response.status === 429 || response.status === 503 || response.status >= 500) {
+            const retryAfterSec = Math.max(1, parseInt(response.headers.get("Retry-After") || "2", 10) || 2);
+            scheduleRetry(retryAfterSec * 1000);
+            return;
+          }
+          if (!response.ok) {
+            const buffered = this.reconcileBuffer.splice(0);
+            this.reconciling = false;
+            for (const ev of buffered) this.applySseEvent(ev);
+            return;
+          }
           const payload = await response.json();
           if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
 
@@ -723,14 +801,11 @@ noindex: true
 
           const serverIds = Array.isArray(payload.ids) ? payload.ids : [];
           const retainedSet = new Set(serverIds);
-          const maxServerId = serverIds.length ? Math.max(...serverIds) : 0;
 
-          // Remove rows deleted/cleared while disconnected, while preserving newer live SSE captures (id > maxServerId)
-          this.requests = this.requests.filter((r) => {
-            if (r.id <= this.clearedUpToId || this.deletedRequestIds.has(r.id)) return false;
-            if (maxServerId > 0 && r.id > maxServerId) return true;
-            return retainedSet.has(r.id);
-          });
+          // Apply authoritative retained ID set to pre-reconnect state
+          this.requests = this.requests.filter(
+            (r) => r.id > this.clearedUpToId && !this.deletedRequestIds.has(r.id) && retainedSet.has(r.id)
+          );
           if (this.selectedRequest && !this.requests.some((r) => r.id === this.selectedRequest.id)) {
             this.selectedRequest = this.requests[0] || null;
           }
@@ -748,6 +823,14 @@ noindex: true
               queuedAny = true;
             }
           }
+
+          // Replay SSE events received while reconciliation was in flight in exact arrival order
+          const buffered = this.reconcileBuffer.splice(0);
+          this.reconciling = false;
+          for (const ev of buffered) {
+            this.applySseEvent(ev);
+          }
+
           if (queuedAny) {
             if (this.pendingCoalesceDeadline === 0) {
               this.pendingCoalesceDeadline = Date.now() + 2500;
@@ -755,7 +838,7 @@ noindex: true
             this.ensurePendingTimer();
           }
         } catch {
-          // Ignore transient reconnect reconciliation errors
+          scheduleRetry(2000);
         }
       },
       resetPendingQueue() {
@@ -999,7 +1082,7 @@ noindex: true
         try {
           const response = await fetch(
             `/api/endpoints/${this.endpointId}/requests/${requestId}`,
-            { method: "DELETE", headers: this.authHeaders() }
+            { method: "DELETE", headers: this.mutationHeaders() }
           );
           if (!response.ok) {
             const payload = await response.json().catch(() => ({}));
@@ -1026,7 +1109,7 @@ noindex: true
         try {
           const response = await fetch(
             `/api/endpoints/${this.endpointId}/requests`,
-            { method: "DELETE", headers: this.authHeaders() }
+            { method: "DELETE", headers: this.mutationHeaders() }
           );
           if (!response.ok) {
             const payload = await response.json().catch(() => ({}));
@@ -1052,7 +1135,7 @@ noindex: true
         try {
           const response = await fetch(`/api/endpoints/${this.endpointId}`, {
             method: "DELETE",
-            headers: this.authHeaders(),
+            headers: this.mutationHeaders(),
           });
           if (!response.ok) {
             const payload = await response.json().catch(() => ({}));
