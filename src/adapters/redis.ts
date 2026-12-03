@@ -7,6 +7,27 @@ const endpointKey = (id: string) => `endpoint:${id}`;
 const requestsKey = (id: string) => `requests:${id}`;
 const seqKey = (id: string) => `request_seq:${id}`;
 
+const CREATE_ENDPOINT_IF_ABSENT_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return {
+    redis.call('HGET', KEYS[1], 'id'),
+    redis.call('HGET', KEYS[1], 'created_at'),
+    redis.call('HGET', KEYS[1], 'expires_at'),
+    redis.call('HGET', KEYS[1], 'password_hash'),
+    redis.call('HGET', KEYS[1], 'generation')
+  }
+end
+redis.call('HSET', KEYS[1],
+  'id', ARGV[1],
+  'created_at', ARGV[2],
+  'expires_at', ARGV[3],
+  'password_hash', ARGV[4],
+  'generation', ARGV[5]
+)
+redis.call('EXPIREAT', KEYS[1], tonumber(ARGV[6]))
+return { ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5] }
+`;
+
 const SAVE_REQUEST_LUA = `
 local created = redis.call('HGET', KEYS[1], 'created_at')
 if not created then
@@ -68,21 +89,24 @@ export class RedisAdapter implements StorageAdapter {
     const unixSeconds = Math.floor(expiresAt.getTime() / 1000);
     const generation = crypto.randomUUID();
 
-    await this.redis.hset(endpointKey(id), {
+    const result = (await this.redis.eval(
+      CREATE_ENDPOINT_IF_ABSENT_LUA,
+      1,
+      endpointKey(id),
       id,
-      created_at: now.toISOString(),
-      expires_at: expiresAt.toISOString(),
-      password_hash: passwordHash ?? "",
+      now.toISOString(),
+      expiresAt.toISOString(),
+      passwordHash ?? "",
       generation,
-    });
-    await this.redis.expireat(endpointKey(id), unixSeconds);
+      String(unixSeconds)
+    )) as [string, string, string, string, string];
 
     return {
-      id,
-      created_at: now.toISOString(),
-      expires_at: expiresAt.toISOString(),
-      password_hash: passwordHash,
-      generation,
+      id: result[0],
+      created_at: result[1],
+      expires_at: result[2],
+      password_hash: result[3] || null,
+      generation: result[4] || result[1],
     };
   }
 

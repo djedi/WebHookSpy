@@ -1,6 +1,7 @@
 import { Elysia, t } from "elysia";
 import { swagger } from "@elysiajs/swagger";
 import fs from "fs/promises";
+import { isIP } from "net";
 import { fileURLToPath } from "url";
 import path from "path";
 import { createStorageAdapter, EndpointMissingError } from "./storage";
@@ -153,19 +154,14 @@ export function resolveClientIp(
     const hops = forwardedFor
       .split(",")
       .map((entry) => normalizeIp(entry))
-      .filter(Boolean);
-    // Walk right-to-left and stop at the first hop not in our trusted proxy set
+      .filter((entry) => entry.length > 0 && isIP(entry) !== 0);
+    // Walk right-to-left and stop at the first valid hop not in our trusted proxy set
     for (let i = hops.length - 1; i >= 0; i--) {
       if (!isTrustedProxy(hops[i], trusted)) {
         return hops[i];
       }
     }
     if (hops.length > 0) return hops[0];
-  }
-
-  const realIp = request.headers.get("x-real-ip");
-  if (realIp?.trim()) {
-    return normalizeIp(realIp);
   }
 
   return normalizedSocket;
@@ -768,7 +764,7 @@ function handleSse(
         };
         subscriber = {
           send,
-          close: closeStream,
+          close: () => abortStream("Endpoint closed"),
           getQueuedBytes,
         };
         addSubscriber(endpointId, subscriber);

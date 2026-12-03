@@ -899,22 +899,43 @@ describe("security hardening", () => {
     expect(missing.status).toBe(404);
   });
 
-  it("resolves client IPs from forwarded headers only for explicitly trusted proxies", () => {
+  it("resolves client IPs from validated X-Forwarded-For only for explicitly trusted proxies", () => {
     const spoofedReq = new Request("http://localhost/api/endpoints", {
       headers: { "x-forwarded-for": "198.51.100.77, 203.0.113.10" },
     });
     // Untrusted socket IP: ignore X-Forwarded-For completely
     expect(resolveClientIp(spoofedReq, "192.0.2.5", "")).toBe("192.0.2.5");
-    expect(resolveClientIp(spoofedReq, "192.0.2.5", "private")).toBe("192.0.2.5");
+    expect(resolveClientIp(spoofedReq, "192.0.2.5", "172.28.0.2")).toBe("192.0.2.5");
+    expect(resolveClientIp(spoofedReq, "172.28.0.99", "172.28.0.2")).toBe("172.28.0.99");
 
-    // Trusted Caddy container on Docker private bridge: take rightmost untrusted hop (203.0.113.10)
-    expect(resolveClientIp(spoofedReq, "172.18.0.2", "private")).toBe("203.0.113.10");
+    // Explicit Caddy peer IP: take rightmost untrusted valid hop (203.0.113.10)
+    expect(resolveClientIp(spoofedReq, "172.28.0.2", "172.28.0.2")).toBe("203.0.113.10");
 
     // Multiple trusted hops: walk right-to-left past trusted proxies
     const chainedReq = new Request("http://localhost/api/endpoints", {
-      headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.42, 172.18.0.3" },
+      headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.42, 172.28.0.3" },
     });
-    expect(resolveClientIp(chainedReq, "172.18.0.2", "private")).toBe("203.0.113.42");
+    expect(resolveClientIp(chainedReq, "172.28.0.2", "172.28.0.2,172.28.0.3")).toBe("203.0.113.42");
+
+    // Reject malformed X-Forwarded-For entries and ignore X-Real-IP
+    const malformedReq = new Request("http://localhost/api/endpoints", {
+      headers: { "x-forwarded-for": "not-an-ip, bogus", "x-real-ip": "203.0.113.99" },
+    });
+    expect(resolveClientIp(malformedReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
+  });
+
+  it("aborts buffered SSE streams on endpoint deletion so queued bytes are discarded", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const sseRes = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
+    expect(sseRes.status).toBe(200);
+    __test.broadcast(endpoint.id, { type: "request", payload: "buffered-data" });
+
+    const delRes = await appRequest(`/api/endpoints/${endpoint.id}`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
+
+    const reader = sseRes.body!.getReader();
+    await expect(reader.read()).rejects.toThrow("Endpoint closed");
   });
 
   it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {

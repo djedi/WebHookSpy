@@ -458,6 +458,9 @@ noindex: true
       initialPayload: null,
       pendingRequestIds: [],
       fetchingPending: false,
+      pendingRetryTimer: null,
+      pendingBackoffUntil: 0,
+      pendingRetries: new Map(),
       deletedRequestIds: new Set(),
       clearGeneration: 0,
       clearingRequests: false,
@@ -622,14 +625,14 @@ noindex: true
             }
           } else if (payload.type === "requests_cleared") {
             this.clearGeneration++;
-            this.pendingRequestIds = [];
+            this.resetPendingQueue();
             this.deletedRequestIds.clear();
             this.requests = [];
             this.selectedRequest = null;
           } else if (payload.type === "endpoint_deleted") {
             this.endpointDeleted = true;
             this.clearGeneration++;
-            this.pendingRequestIds = [];
+            this.resetPendingQueue();
             this.deletedRequestIds.clear();
             this.requests = [];
             this.selectedRequest = null;
@@ -645,27 +648,75 @@ noindex: true
           setTimeout(() => this.subscribe(), 1500);
         };
       },
-      async drainPendingRequests(retryCount = 0) {
+      resetPendingQueue() {
+        this.pendingRequestIds = [];
+        this.pendingRetries.clear();
+        this.pendingBackoffUntil = 0;
+        if (this.pendingRetryTimer) {
+          clearTimeout(this.pendingRetryTimer);
+          this.pendingRetryTimer = null;
+        }
+      },
+      schedulePendingDrain(delayMs) {
+        const deadline = Date.now() + Math.max(0, delayMs);
+        if (deadline > this.pendingBackoffUntil) {
+          this.pendingBackoffUntil = deadline;
+        }
+        if (this.pendingRetryTimer) return;
+        const waitMs = Math.max(0, this.pendingBackoffUntil - Date.now());
+        this.pendingRetryTimer = setTimeout(() => {
+          this.pendingRetryTimer = null;
+          this.drainPendingRequests();
+        }, waitMs);
+      },
+      async drainPendingRequests() {
         if (this.fetchingPending || this.endpointDeleted || !this.pendingRequestIds.length) return;
+        if (Date.now() < this.pendingBackoffUntil) {
+          this.schedulePendingDrain(this.pendingBackoffUntil - Date.now());
+          return;
+        }
         this.fetchingPending = true;
         try {
           while (this.pendingRequestIds.length && !this.endpointDeleted) {
+            if (Date.now() < this.pendingBackoffUntil) {
+              this.schedulePendingDrain(this.pendingBackoffUntil - Date.now());
+              break;
+            }
             const requestId = this.pendingRequestIds.shift();
             if (this.deletedRequestIds.has(requestId) || this.requests.some((r) => r.id === requestId)) {
+              this.pendingRetries.delete(requestId);
               continue;
             }
             const gen = this.clearGeneration;
-            const res = await fetch(`/api/endpoints/${this.endpointId}/requests/${requestId}`, {
-              headers: this.authHeaders(),
-            });
+            let res;
+            try {
+              res = await fetch(`/api/endpoints/${this.endpointId}/requests/${requestId}`, {
+                headers: this.authHeaders(),
+              });
+            } catch {
+              const attempts = (this.pendingRetries.get(requestId) || 0) + 1;
+              if (attempts <= 3 && !this.endpointDeleted && gen === this.clearGeneration) {
+                this.pendingRetries.set(requestId, attempts);
+                this.pendingRequestIds.unshift(requestId);
+                this.schedulePendingDrain(2000);
+                break;
+              }
+              this.pendingRetries.delete(requestId);
+              continue;
+            }
             if (res.status === 429 || res.status === 503) {
-              if (retryCount < 3 && !this.endpointDeleted && gen === this.clearGeneration) {
+              const attempts = (this.pendingRetries.get(requestId) || 0) + 1;
+              if (attempts <= 3 && !this.endpointDeleted && gen === this.clearGeneration) {
+                this.pendingRetries.set(requestId, attempts);
                 this.pendingRequestIds.unshift(requestId);
                 const retryAfterSec = Math.max(1, parseInt(res.headers.get("Retry-After") || "2", 10) || 2);
-                setTimeout(() => this.drainPendingRequests(retryCount + 1), retryAfterSec * 1000);
+                this.schedulePendingDrain(retryAfterSec * 1000);
+                break;
               }
-              return;
+              this.pendingRetries.delete(requestId);
+              continue;
             }
+            this.pendingRetries.delete(requestId);
             if (!res.ok) continue;
             const request = await res.json();
             if (this.endpointDeleted || gen !== this.clearGeneration || this.deletedRequestIds.has(request.id)) {
@@ -684,10 +735,13 @@ noindex: true
               }
             }
           }
-        } catch {
-          // Ignore transient fetch errors
         } finally {
           this.fetchingPending = false;
+          if (this.pendingRequestIds.length && !this.endpointDeleted && !this.pendingRetryTimer) {
+            if (Date.now() < this.pendingBackoffUntil) {
+              this.schedulePendingDrain(this.pendingBackoffUntil - Date.now());
+            }
+          }
         }
       },
       humanTime(value) {

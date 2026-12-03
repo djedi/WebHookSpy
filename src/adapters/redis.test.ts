@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { RedisAdapter } from "./redis";
 import { EndpointMissingError } from "../storage";
 
@@ -121,22 +121,66 @@ describe("RedisAdapter", async () => {
     expect(await adapter.getEndpoint("redisep07")).toBeUndefined();
 
     // Recreating in the same millisecond assigns a distinct generation and rejects old generation writes
-    const replacement = await adapter.createEndpoint("redisep07", null);
-    expect(replacement.generation).not.toBe(ep.generation);
-    await expect(
+    const frozen = new Date(ep.created_at);
+    setSystemTime(frozen);
+    try {
+      const replacement = await adapter.createEndpoint("redisep07", null);
+      expect(replacement.created_at).toBe(ep.created_at);
+      expect(replacement.generation).not.toBe(ep.generation);
+      await expect(
+        adapter.saveRequest({
+          endpoint_id: "redisep07",
+          method: "POST",
+          headers: "{}",
+          body: "stale-after-recreate",
+          truncated: false,
+          query: null,
+          created_at: new Date().toISOString(),
+          path: "/redisep07",
+          ip: null,
+          expected_generation: ep.generation,
+        })
+      ).rejects.toBeInstanceOf(EndpointMissingError);
+      expect(await adapter.getRequests("redisep07")).toHaveLength(0);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  it("preserves the winning generation during concurrent endpoint creation", async () => {
+    const [epA, epB] = await Promise.all([
+      adapter.createEndpoint("redisep08", null),
+      adapter.createEndpoint("redisep08", null),
+    ]);
+    expect(epA.generation).toBe(epB.generation);
+
+    const [reqA, reqB] = await Promise.all([
       adapter.saveRequest({
-        endpoint_id: "redisep07",
+        endpoint_id: "redisep08",
         method: "POST",
         headers: "{}",
-        body: "stale-after-recreate",
+        body: "a",
         truncated: false,
         query: null,
         created_at: new Date().toISOString(),
-        path: "/redisep07",
+        path: "/redisep08",
         ip: null,
-        expected_generation: ep.generation,
-      })
-    ).rejects.toBeInstanceOf(EndpointMissingError);
-    expect(await adapter.getRequests("redisep07")).toHaveLength(0);
+        expected_generation: epA.generation,
+      }),
+      adapter.saveRequest({
+        endpoint_id: "redisep08",
+        method: "POST",
+        headers: "{}",
+        body: "b",
+        truncated: false,
+        query: null,
+        created_at: new Date().toISOString(),
+        path: "/redisep08",
+        ip: null,
+        expected_generation: epB.generation,
+      }),
+    ]);
+    expect(reqA.id).not.toBe(reqB.id);
+    expect(await adapter.getRequests("redisep08")).toHaveLength(2);
   });
 });

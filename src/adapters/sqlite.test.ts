@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "fs";
 import os from "os";
@@ -154,19 +154,26 @@ describe("SqliteAdapter", () => {
     });
 
     it("rejects stale saveRequest when endpoint is deleted and recreated in the same millisecond", async () => {
-      const first = await adapter.createEndpoint("ep05c", null);
-      await adapter.deleteEndpoint("ep05c");
-      const replacement = await adapter.createEndpoint("ep05c", null);
-      expect(replacement.generation).not.toBe(first.generation);
+      const frozen = new Date("2026-01-01T00:00:00.000Z");
+      setSystemTime(frozen);
+      try {
+        const first = await adapter.createEndpoint("ep05c", null);
+        await adapter.deleteEndpoint("ep05c");
+        const replacement = await adapter.createEndpoint("ep05c", null);
+        expect(replacement.created_at).toBe(first.created_at);
+        expect(replacement.generation).not.toBe(first.generation);
 
-      await expect(
-        adapter.saveRequest({
-          ...makeRequestData("ep05c"),
-          expected_generation: first.generation,
-        })
-      ).rejects.toBeInstanceOf(EndpointMissingError);
+        await expect(
+          adapter.saveRequest({
+            ...makeRequestData("ep05c"),
+            expected_generation: first.generation,
+          })
+        ).rejects.toBeInstanceOf(EndpointMissingError);
 
-      expect((await adapter.getRequests("ep05c")).length).toBe(0);
+        expect((await adapter.getRequests("ep05c")).length).toBe(0);
+      } finally {
+        setSystemTime();
+      }
     });
   });
 

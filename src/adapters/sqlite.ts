@@ -68,7 +68,7 @@ export class SqliteAdapter implements StorageAdapter {
     const expiresAt = new Date(now.getTime() + EXPIRATION_MS);
     const generation = crypto.randomUUID();
     this.db.run(
-      "INSERT INTO endpoints (id, created_at, expires_at, password_hash, generation) VALUES (?, ?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO endpoints (id, created_at, expires_at, password_hash, generation) VALUES (?, ?, ?, ?, ?)",
       id,
       now.toISOString(),
       expiresAt.toISOString(),
