@@ -922,20 +922,41 @@ describe("security hardening", () => {
       headers: { "x-forwarded-for": "not-an-ip, bogus", "x-real-ip": "203.0.113.99" },
     });
     expect(resolveClientIp(malformedReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
+
+    // Stop at malformed hop in mixed valid-and-malformed chain (never trust entries left of a malformed hop)
+    const mixedMalformedReq = new Request("http://localhost/api/endpoints", {
+      headers: { "x-forwarded-for": "203.0.113.10, not-an-ip" },
+    });
+    expect(resolveClientIp(mixedMalformedReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
   });
 
-  it("aborts buffered SSE streams on endpoint deletion so queued bytes are discarded", async () => {
+  it("delivers endpoint_deleted to reading SSE subscribers and aborts stalled subscribers after drain timeout", async () => {
     const { endpoint } = await __test.createEndpoint();
-    const sseRes = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
-    expect(sseRes.status).toBe(200);
-    __test.broadcast(endpoint.id, { type: "request", payload: "buffered-data" });
 
-    const delRes = await appRequest(`/api/endpoints/${endpoint.id}`, { method: "DELETE" });
-    expect(delRes.status).toBe(200);
-    expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
+    // Reading subscriber receives endpoint_deleted cleanly and closes
+    const readingRes = __test.handleSse(endpoint.id, 4096, 16384, 50);
+    const reader = readingRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const readyChunk = await reader.read();
+    expect(decoder.decode(readyChunk.value)).toContain("event: ready");
 
-    const reader = sseRes.body!.getReader();
-    await expect(reader.read()).rejects.toThrow("Endpoint closed");
+    // Stalled subscriber holds buffered bytes and does not read
+    const stalledRes = __test.handleSse(endpoint.id, 4096, 16384, 40);
+    __test.broadcast(endpoint.id, { type: "endpoint_deleted" });
+    __test.closeSubscribers(endpoint.id);
+
+    // Reading subscriber receives the terminal endpoint_deleted event and then EOF
+    const deletedChunk = await reader.read();
+    expect(decoder.decode(deletedChunk.value)).toContain('"type":"endpoint_deleted"');
+    const eofChunk = await reader.read();
+    expect(eofChunk.done).toBe(true);
+
+    // Stalled subscriber stays accounted in global buffered bytes until drain timeout aborts it
+    expect(__test.getTotalSseBufferedBytes()).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(__test.getTotalSseBufferedBytes()).toBe(0);
+    const stalledReader = stalledRes.body!.getReader();
+    await expect(stalledReader.read()).rejects.toThrow("Endpoint closed");
   });
 
   it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {

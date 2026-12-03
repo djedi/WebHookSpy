@@ -53,6 +53,7 @@ const MAX_TOTAL_SUBSCRIBERS = 1_000;
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_SSE_BUFFER_BYTES = 32 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES = 1024 * 1024;
+const SSE_DRAIN_TIMEOUT_MS = 1_000;
 
 // Password hashing / verification concurrency limits (Argon2id uses ~64MiB per job)
 const MAX_CONCURRENT_PASSWORD_OPS = 4;
@@ -151,17 +152,18 @@ export function resolveClientIp(
 
   const forwardedFor = request.headers.get("x-forwarded-for");
   if (forwardedFor) {
-    const hops = forwardedFor
-      .split(",")
-      .map((entry) => normalizeIp(entry))
-      .filter((entry) => entry.length > 0 && isIP(entry) !== 0);
-    // Walk right-to-left and stop at the first valid hop not in our trusted proxy set
-    for (let i = hops.length - 1; i >= 0; i--) {
-      if (!isTrustedProxy(hops[i], trusted)) {
-        return hops[i];
+    const rawHops = forwardedFor.split(",").map((entry) => normalizeIp(entry));
+    // Walk right-to-left: validate each hop in traversal order and stop at any malformed hop
+    for (let i = rawHops.length - 1; i >= 0; i--) {
+      const hop = rawHops[i];
+      if (!hop || isIP(hop) === 0) {
+        return normalizedSocket;
+      }
+      if (!isTrustedProxy(hop, trusted)) {
+        return hop;
       }
     }
-    if (hops.length > 0) return hops[0];
+    return normalizedSocket;
   }
 
   return normalizedSocket;
@@ -178,6 +180,7 @@ const limiterLastSweep = new WeakMap<
 
 // SSE subscribers
 const subscribers = new Map<string, Set<Subscriber>>();
+const drainingSubscribers = new Set<Subscriber>();
 let lastCleanup = 0;
 
 const encoder = new TextEncoder();
@@ -390,6 +393,9 @@ function getTotalSseBufferedBytes(): number {
     for (const sub of set) {
       total += sub.getQueuedBytes();
     }
+  }
+  for (const sub of drainingSubscribers) {
+    total += sub.getQueuedBytes();
   }
   return total;
 }
@@ -703,51 +709,88 @@ async function handleEndpointMetadata(endpointId: string): Promise<Response> {
 function handleSse(
   endpointId: string,
   maxBufferBytes = MAX_SSE_BUFFER_BYTES,
-  maxTotalBufferBytes = MAX_TOTAL_SSE_BUFFER_BYTES
+  maxTotalBufferBytes = MAX_TOTAL_SSE_BUFFER_BYTES,
+  drainTimeoutMs = SSE_DRAIN_TIMEOUT_MS
 ): Response {
   let subscriber: Subscriber | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  let draining = false;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
   const cleanup = () => {
     if (heartbeat) {
       clearInterval(heartbeat);
       heartbeat = undefined;
     }
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+    }
     if (subscriber) {
       removeSubscriber(endpointId, subscriber);
+      drainingSubscribers.delete(subscriber);
       subscriber = undefined;
     }
   };
+
+  const getQueuedBytes = () => {
+    if (closed || !streamController) return 0;
+    const desired = streamController.desiredSize ?? maxBufferBytes;
+    return Math.max(0, maxBufferBytes - desired);
+  };
+
+  const finishClose = () => {
+    if (closed) return;
+    closed = true;
+    draining = false;
+    cleanup();
+    try {
+      streamController?.close();
+    } catch {
+      // Ignore closing errors
+    }
+  };
+
+  const abortStream = (reason: string) => {
+    if (closed) return;
+    closed = true;
+    draining = false;
+    cleanup();
+    try {
+      streamController?.error(new Error(reason));
+    } catch {
+      // Ignore abort errors
+    }
+  };
+
   const stream = new ReadableStream<Uint8Array>(
     {
       start(controller) {
-        const getQueuedBytes = () => {
-          if (closed) return 0;
-          const desired = controller.desiredSize ?? maxBufferBytes;
-          return Math.max(0, maxBufferBytes - desired);
-        };
-        const closeStream = () => {
-          if (closed) return;
-          closed = true;
-          cleanup();
-          try {
-            controller.close();
-          } catch {
-            // Ignore closing errors
+        streamController = controller;
+        const drainAndClose = () => {
+          if (closed || draining) return;
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = undefined;
           }
-        };
-        const abortStream = (reason: string) => {
-          if (closed) return;
-          closed = true;
-          cleanup();
-          try {
-            controller.error(new Error(reason));
-          } catch {
-            // Ignore abort errors
+          if (getQueuedBytes() === 0) {
+            finishClose();
+            return;
           }
+          draining = true;
+          if (subscriber) {
+            removeSubscriber(endpointId, subscriber);
+            drainingSubscribers.add(subscriber);
+          }
+          drainTimer = setTimeout(() => {
+            abortStream("Endpoint closed");
+          }, drainTimeoutMs);
+          drainTimer.unref();
         };
         const send = (chunk: string) => {
-          if (closed) return;
+          if (closed || draining) return;
           const bytes = encoder.encode(chunk);
           if (
             getQueuedBytes() + bytes.byteLength > maxBufferBytes ||
@@ -764,7 +807,7 @@ function handleSse(
         };
         subscriber = {
           send,
-          close: () => abortStream("Endpoint closed"),
+          close: drainAndClose,
           getQueuedBytes,
         };
         addSubscriber(endpointId, subscriber);
@@ -775,8 +818,14 @@ function handleSse(
           }, 15_000);
         }
       },
+      pull() {
+        if (draining && getQueuedBytes() === 0) {
+          finishClose();
+        }
+      },
       cancel() {
         closed = true;
+        draining = false;
         cleanup();
       },
     },
@@ -802,14 +851,17 @@ export const __test = {
     requestLimiter.clear();
     authLimiter.clear();
     subscribers.clear();
+    drainingSubscribers.clear();
     lastCleanup = 0;
     return storage.clearAll();
   },
   handleEndpointMetadata,
   handleSse,
   broadcast,
+  closeSubscribers,
   deleteEndpoint: (id: string) => storage.deleteEndpoint(id),
   getSubscriberCount: (id: string) => subscribers.get(id)?.size ?? 0,
+  getTotalSseBufferedBytes,
   runPasswordOp,
   PasswordQueueFullError,
   handleWebhookCapture: (
