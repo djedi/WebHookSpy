@@ -31,7 +31,8 @@ type SerializableRequest = {
 };
 
 type Subscriber = {
-  send: (payload: string) => void;
+  endpointId: string;
+  send: (payload: string, isTerminal?: boolean) => void;
   close: () => void;
   getQueuedBytes: () => number;
 };
@@ -54,6 +55,9 @@ const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_SSE_BUFFER_BYTES = 32 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES = 1024 * 1024;
 const SSE_DRAIN_TIMEOUT_MS = 1_000;
+const SSE_TERMINAL_RESERVE_BYTES = 128;
+const MAX_BATCH_REQUEST_IDS = 20;
+const MAX_BATCH_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 // Password hashing / verification concurrency limits (Argon2id uses ~64MiB per job)
 const MAX_CONCURRENT_PASSWORD_OPS = 4;
@@ -379,8 +383,24 @@ function maybeCleanupExpired(): void {
   });
 }
 
+function subscriberKey(endpointId: string, generation: string): string {
+  return `${endpointId}:${generation}`;
+}
+
+function getEndpointSubscriberCount(endpointId: string): number {
+  let count = 0;
+  const prefix = `${endpointId}:`;
+  for (const [key, set] of subscribers) {
+    if (key.startsWith(prefix)) count += set.size;
+  }
+  for (const sub of drainingSubscribers) {
+    if (sub.endpointId === endpointId) count++;
+  }
+  return count;
+}
+
 function getTotalSubscribers(): number {
-  let total = 0;
+  let total = drainingSubscribers.size;
   for (const set of subscribers.values()) {
     total += set.size;
   }
@@ -400,26 +420,34 @@ function getTotalSseBufferedBytes(): number {
   return total;
 }
 
-function addSubscriber(endpointId: string, subscriber: Subscriber): void {
-  const set = subscribers.get(endpointId) ?? new Set<Subscriber>();
+function addSubscriber(endpointId: string, generation: string, subscriber: Subscriber): void {
+  const key = subscriberKey(endpointId, generation);
+  const set = subscribers.get(key) ?? new Set<Subscriber>();
   set.add(subscriber);
-  subscribers.set(endpointId, set);
+  subscribers.set(key, set);
 }
 
-function removeSubscriber(endpointId: string, subscriber: Subscriber): void {
-  const set = subscribers.get(endpointId);
+function removeSubscriber(endpointId: string, generation: string, subscriber: Subscriber): void {
+  const key = subscriberKey(endpointId, generation);
+  const set = subscribers.get(key);
   if (!set) return;
   set.delete(subscriber);
-  if (!set.size) subscribers.delete(endpointId);
+  if (!set.size) subscribers.delete(key);
 }
 
-function broadcast(endpointId: string, payload: unknown): void {
-  const set = subscribers.get(endpointId);
+function broadcast(
+  endpointId: string,
+  generation: string,
+  payload: unknown,
+  isTerminal = false
+): void {
+  const key = subscriberKey(endpointId, generation);
+  const set = subscribers.get(key);
   if (!set?.size) return;
   const body = `data: ${JSON.stringify(payload)}\n\n`;
   for (const subscriber of set) {
     try {
-      subscriber.send(body);
+      subscriber.send(body, isTerminal);
     } catch {
       subscriber.close();
       set.delete(subscriber);
@@ -427,17 +455,18 @@ function broadcast(endpointId: string, payload: unknown): void {
   }
 }
 
-function closeSubscribers(endpointId: string): void {
-  const set = subscribers.get(endpointId);
+function closeSubscribers(endpointId: string, generation: string): void {
+  const key = subscriberKey(endpointId, generation);
+  const set = subscribers.get(key);
   if (!set?.size) return;
-  for (const subscriber of set) {
+  for (const subscriber of Array.from(set)) {
     try {
       subscriber.close();
     } catch {
       // Ignore closing errors
     }
   }
-  subscribers.delete(endpointId);
+  subscribers.delete(key);
 }
 
 // Clean up old rate limit entries periodically
@@ -599,13 +628,14 @@ async function handleWebhookCapture(
 
   await Promise.all([storage.refreshExpiration(endpoint.id), storage.pruneRequests(endpoint.id)]);
 
+  const generation = endpoint.generation ?? endpoint.created_at;
   const mapped = mapRequest(row);
   const fullEventPayload = { type: "request", request: mapped };
   const serializedSize = encoder.encode(`data: ${JSON.stringify(fullEventPayload)}\n\n`).byteLength;
   if (serializedSize > MAX_SSE_EVENT_BYTES) {
-    broadcast(endpoint.id, { type: "request_available", requestId: row.id });
+    broadcast(endpoint.id, generation, { type: "request_available", requestId: row.id });
   } else {
-    broadcast(endpoint.id, fullEventPayload);
+    broadcast(endpoint.id, generation, fullEventPayload);
   }
 
   // Azure Event Grid validation handshake
@@ -708,6 +738,7 @@ async function handleEndpointMetadata(endpointId: string): Promise<Response> {
 
 function handleSse(
   endpointId: string,
+  generation: string,
   maxBufferBytes = MAX_SSE_BUFFER_BYTES,
   maxTotalBufferBytes = MAX_TOTAL_SSE_BUFFER_BYTES,
   drainTimeoutMs = SSE_DRAIN_TIMEOUT_MS
@@ -718,6 +749,8 @@ function handleSse(
   let closed = false;
   let draining = false;
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const streamReserve = Math.min(SSE_TERMINAL_RESERVE_BYTES, Math.floor(maxBufferBytes / 4));
+  const totalReserve = Math.min(SSE_TERMINAL_RESERVE_BYTES, Math.floor(maxTotalBufferBytes / 4));
 
   const cleanup = () => {
     if (heartbeat) {
@@ -729,7 +762,7 @@ function handleSse(
       drainTimer = undefined;
     }
     if (subscriber) {
-      removeSubscriber(endpointId, subscriber);
+      removeSubscriber(endpointId, generation, subscriber);
       drainingSubscribers.delete(subscriber);
       subscriber = undefined;
     }
@@ -781,7 +814,7 @@ function handleSse(
           }
           draining = true;
           if (subscriber) {
-            removeSubscriber(endpointId, subscriber);
+            removeSubscriber(endpointId, generation, subscriber);
             drainingSubscribers.add(subscriber);
           }
           drainTimer = setTimeout(() => {
@@ -789,12 +822,16 @@ function handleSse(
           }, drainTimeoutMs);
           drainTimer.unref();
         };
-        const send = (chunk: string) => {
+        const send = (chunk: string, isTerminal = false) => {
           if (closed || draining) return;
           const bytes = encoder.encode(chunk);
+          const effectiveStreamLimit = isTerminal ? maxBufferBytes : maxBufferBytes - streamReserve;
+          const effectiveTotalLimit = isTerminal
+            ? maxTotalBufferBytes
+            : maxTotalBufferBytes - totalReserve;
           if (
-            getQueuedBytes() + bytes.byteLength > maxBufferBytes ||
-            getTotalSseBufferedBytes() + bytes.byteLength > maxTotalBufferBytes
+            getQueuedBytes() + bytes.byteLength > effectiveStreamLimit ||
+            getTotalSseBufferedBytes() + bytes.byteLength > effectiveTotalLimit
           ) {
             abortStream("SSE buffer limit exceeded");
             return;
@@ -806,11 +843,12 @@ function handleSse(
           }
         };
         subscriber = {
+          endpointId,
           send,
           close: drainAndClose,
           getQueuedBytes,
         };
-        addSubscriber(endpointId, subscriber);
+        addSubscriber(endpointId, generation, subscriber);
         send(`event: ready\ndata: {}\n\n`);
         if (!closed) {
           heartbeat = setInterval(() => {
@@ -860,7 +898,8 @@ export const __test = {
   broadcast,
   closeSubscribers,
   deleteEndpoint: (id: string) => storage.deleteEndpoint(id),
-  getSubscriberCount: (id: string) => subscribers.get(id)?.size ?? 0,
+  getSubscriberCount: (id: string) => getEndpointSubscriberCount(id),
+  getTotalSubscribers,
   getTotalSseBufferedBytes,
   runPasswordOp,
   PasswordQueueFullError,
@@ -1032,6 +1071,40 @@ export function createApp() {
         if (authError) return authError;
 
         set.headers["Cache-Control"] = "no-store";
+
+        // Bounded batch lookup by comma-separated request IDs (used by compact SSE catch-up)
+        if (query.ids) {
+          const parsedIds = Array.from(
+            new Set(
+              query.ids
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => /^[0-9]+$/.test(s))
+                .map((s) => Number(s))
+            )
+          ).slice(0, MAX_BATCH_REQUEST_IDS);
+
+          const batch: SerializableRequest[] = [];
+          let totalBytes = 2; // "[]"
+          let truncatedBatch = false;
+          for (const reqId of parsedIds) {
+            const row = await storage.getRequest(endpoint.id, reqId);
+            if (!row) continue;
+            const mapped = mapRequest(row);
+            const itemBytes = encoder.encode(JSON.stringify(mapped)).byteLength + 1;
+            if (batch.length > 0 && totalBytes + itemBytes > MAX_BATCH_RESPONSE_BYTES) {
+              truncatedBatch = true;
+              break;
+            }
+            batch.push(mapped);
+            totalBytes += itemBytes;
+          }
+          if (truncatedBatch) {
+            set.headers["X-Batch-Truncated"] = "true";
+          }
+          return batch;
+        }
+
         const rows = await storage.getRequests(params.id, 100);
         return {
           id: endpoint.id,
@@ -1084,6 +1157,40 @@ export function createApp() {
         if (authError) return authError;
 
         set.headers["Cache-Control"] = "no-store";
+
+        // Bounded batch lookup by comma-separated request IDs (used by compact SSE catch-up)
+        if (query.ids) {
+          const parsedIds = Array.from(
+            new Set(
+              query.ids
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => /^[0-9]+$/.test(s))
+                .map((s) => Number(s))
+            )
+          ).slice(0, MAX_BATCH_REQUEST_IDS);
+
+          const batch: SerializableRequest[] = [];
+          let totalBytes = 2; // "[]"
+          let truncatedBatch = false;
+          for (const reqId of parsedIds) {
+            const row = await storage.getRequest(endpoint.id, reqId);
+            if (!row) continue;
+            const mapped = mapRequest(row);
+            const itemBytes = encoder.encode(JSON.stringify(mapped)).byteLength + 1;
+            if (batch.length > 0 && totalBytes + itemBytes > MAX_BATCH_RESPONSE_BYTES) {
+              truncatedBatch = true;
+              break;
+            }
+            batch.push(mapped);
+            totalBytes += itemBytes;
+          }
+          if (truncatedBatch) {
+            set.headers["X-Batch-Truncated"] = "true";
+          }
+          return batch;
+        }
+
         const rows = await storage.getRequests(params.id, 100);
         let requests = rows.map(mapRequest);
 
@@ -1184,6 +1291,7 @@ export function createApp() {
           header_key: t.Optional(t.String({ description: "Filter by header key existence (case-insensitive)" })),
           header_value: t.Optional(t.String({ description: "Filter by header name:value (e.g., 'content-type:application/json')" })),
           limit: t.Optional(t.String({ description: "Limit number of results" })),
+          ids: t.Optional(t.String({ description: "Comma-separated request IDs for bounded batch lookup (max 20)" })),
         }),
         detail: {
           tags: ["endpoints"],
@@ -1306,7 +1414,7 @@ export function createApp() {
         );
         if (authError) return authError;
 
-        const endpointSubCount = subscribers.get(params.id)?.size ?? 0;
+        const endpointSubCount = getEndpointSubscriberCount(params.id);
         if (
           endpointSubCount >= MAX_SUBSCRIBERS_PER_ENDPOINT ||
           getTotalSubscribers() >= MAX_TOTAL_SUBSCRIBERS
@@ -1315,7 +1423,7 @@ export function createApp() {
           return { error: "Too many active stream connections." };
         }
 
-        return handleSse(params.id);
+        return handleSse(params.id, endpoint.generation ?? endpoint.created_at);
       },
       {
         params: t.Object({
@@ -1368,7 +1476,10 @@ export function createApp() {
         }
 
         await storage.deleteRequest(endpoint.id, requestId);
-        broadcast(endpoint.id, { type: "request_deleted", requestId });
+        broadcast(endpoint.id, endpoint.generation ?? endpoint.created_at, {
+          type: "request_deleted",
+          requestId,
+        });
         return { success: true };
       },
       {
@@ -1416,7 +1527,11 @@ export function createApp() {
         if (authError) return authError;
 
         const deleted = await storage.deleteRequests(endpoint.id);
-        if (deleted > 0) broadcast(endpoint.id, { type: "requests_cleared" });
+        if (deleted > 0) {
+          broadcast(endpoint.id, endpoint.generation ?? endpoint.created_at, {
+            type: "requests_cleared",
+          });
+        }
         return { success: true, deleted };
       },
       {
@@ -1462,9 +1577,10 @@ export function createApp() {
         );
         if (authError) return authError;
 
+        const generation = endpoint.generation ?? endpoint.created_at;
         await storage.deleteEndpoint(endpoint.id);
-        broadcast(endpoint.id, { type: "endpoint_deleted" });
-        closeSubscribers(endpoint.id);
+        broadcast(endpoint.id, generation, { type: "endpoint_deleted" }, true);
+        closeSubscribers(endpoint.id, generation);
         return { success: true };
       },
       {

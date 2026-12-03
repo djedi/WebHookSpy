@@ -597,13 +597,7 @@ noindex: true
           const payload = JSON.parse(event.data);
           if (payload.type === "request") {
             if (!payload.request) return;
-            const selectedId = this.selectedRequest?.id;
-            this.requests = [payload.request, ...this.requests].slice(0, 100);
-            if (!selectedId || selectedId === payload.request.id) {
-              this.selectedRequest = this.requests[0] || null;
-            } else {
-              this.selectedRequest = this.requests.find((request) => request.id === selectedId) || this.requests[0] || null;
-            }
+            this.mergeCapturedRequests([payload.request]);
           } else if (payload.type === "request_available") {
             if (payload.requestId == null) return;
             const reqId = payload.requestId;
@@ -613,7 +607,8 @@ noindex: true
               !this.pendingRequestIds.includes(reqId)
             ) {
               this.pendingRequestIds.push(reqId);
-              this.drainPendingRequests();
+              // Debounce compact catch-up so spaced bursts coalesce within the auth rate-limit budget
+              this.schedulePendingDrain(2500);
             }
           } else if (payload.type === "request_deleted") {
             if (payload.requestId == null) return;
@@ -716,12 +711,8 @@ noindex: true
             if (!this.pendingRequestIds.length) break;
 
             const gen = this.clearGeneration;
-            const coalesced = this.pendingRequestIds.length > 1;
-            const batchIds = coalesced ? this.pendingRequestIds.splice(0) : [this.pendingRequestIds.shift()];
-            const retryKey = coalesced ? "__batch__" : batchIds[0];
-            const url = coalesced
-              ? `/api/endpoints/${this.endpointId}`
-              : `/api/endpoints/${this.endpointId}/requests/${batchIds[0]}`;
+            const batchIds = this.pendingRequestIds.splice(0, 10);
+            const url = `/api/endpoints/${this.endpointId}/requests?ids=${encodeURIComponent(batchIds.join(","))}`;
 
             let res;
             let payload;
@@ -729,39 +720,69 @@ noindex: true
               res = await fetch(url, { headers: this.authHeaders() });
               if (res.status === 429 || res.status === 503) {
                 const retryAfterSec = Math.max(1, parseInt(res.headers.get("Retry-After") || "2", 10) || 2);
-                const attempts = (this.pendingRetries.get(retryKey) || 0) + 1;
-                if (attempts <= 3 && !this.endpointDeleted && gen === this.clearGeneration) {
-                  this.pendingRetries.set(retryKey, attempts);
-                  this.pendingRequestIds.unshift(...batchIds);
-                  this.schedulePendingDrain(retryAfterSec * 1000);
-                  break;
+                const retryableIds = [];
+                for (const id of batchIds) {
+                  const attempts = (this.pendingRetries.get(id) || 0) + 1;
+                  if (attempts <= 3) {
+                    this.pendingRetries.set(id, attempts);
+                    retryableIds.push(id);
+                  } else {
+                    this.pendingRetries.delete(id);
+                  }
                 }
-                this.pendingRetries.delete(retryKey);
-                continue;
+                if (retryableIds.length && !this.endpointDeleted && gen === this.clearGeneration) {
+                  this.pendingRequestIds.unshift(...retryableIds);
+                }
+                // Always honor Retry-After backoff even if this batch exhausted its retries
+                this.schedulePendingDrain(retryAfterSec * 1000);
+                break;
               }
               if (!res.ok) {
-                this.pendingRetries.delete(retryKey);
+                for (const id of batchIds) this.pendingRetries.delete(id);
                 continue;
               }
               payload = await res.json();
             } catch {
-              const attempts = (this.pendingRetries.get(retryKey) || 0) + 1;
-              if (attempts <= 3 && !this.endpointDeleted && gen === this.clearGeneration) {
-                this.pendingRetries.set(retryKey, attempts);
-                this.pendingRequestIds.unshift(...batchIds);
-                this.schedulePendingDrain(2000);
-                break;
+              const retryableIds = [];
+              for (const id of batchIds) {
+                const attempts = (this.pendingRetries.get(id) || 0) + 1;
+                if (attempts <= 3) {
+                  this.pendingRetries.set(id, attempts);
+                  retryableIds.push(id);
+                } else {
+                  this.pendingRetries.delete(id);
+                }
               }
-              this.pendingRetries.delete(retryKey);
-              continue;
+              if (retryableIds.length && !this.endpointDeleted && gen === this.clearGeneration) {
+                this.pendingRequestIds.unshift(...retryableIds);
+              }
+              this.schedulePendingDrain(2000);
+              break;
             }
 
-            this.pendingRetries.delete(retryKey);
             if (this.endpointDeleted || gen !== this.clearGeneration) continue;
-            if (coalesced) {
-              this.mergeCapturedRequests(payload.requests || []);
-            } else {
-              this.mergeCapturedRequests([payload]);
+            const returnedItems = Array.isArray(payload) ? payload : [];
+            const returnedIds = new Set(returnedItems.map((item) => item.id));
+            const batchTruncated = res.headers.get("X-Batch-Truncated") === "true";
+
+            for (const id of batchIds) {
+              if (returnedIds.has(id) || !batchTruncated) {
+                this.pendingRetries.delete(id);
+              }
+            }
+            if (batchTruncated) {
+              const remainingIds = batchIds.filter(
+                (id) => !returnedIds.has(id) && !this.deletedRequestIds.has(id)
+              );
+              if (remainingIds.length) {
+                this.pendingRequestIds.unshift(...remainingIds);
+              }
+            }
+            this.mergeCapturedRequests(returnedItems);
+            if (this.pendingRequestIds.length) {
+              // Pace follow-up batches to stay within the auth rate-limit budget
+              this.schedulePendingDrain(2500);
+              break;
             }
           }
         } finally {

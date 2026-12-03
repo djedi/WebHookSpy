@@ -771,11 +771,12 @@ describe("security hardening", () => {
 
   it("aborts slow SSE subscribers when buffered payload exceeds per-stream or total budget", async () => {
     const { endpoint } = await __test.createEndpoint();
-    const response = __test.handleSse(endpoint.id, 128, 256);
+    const gen = endpoint.generation ?? endpoint.created_at;
+    const response = __test.handleSse(endpoint.id, gen, 128, 256);
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
 
     // Broadcast a payload larger than the 128-byte buffer without reading from the stream
-    __test.broadcast(endpoint.id, { type: "request", payload: "x".repeat(512) });
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "x".repeat(512) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
 
     // Stream should be aborted (erroring on read) rather than retaining queued chunks
@@ -930,20 +931,25 @@ describe("security hardening", () => {
     expect(resolveClientIp(mixedMalformedReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
   });
 
-  it("delivers endpoint_deleted to reading SSE subscribers and aborts stalled subscribers after drain timeout", async () => {
+  it("delivers endpoint_deleted to reading SSE subscribers, counts draining streams in caps, and aborts stalled subscribers after drain timeout", async () => {
     const { endpoint } = await __test.createEndpoint();
+    const gen = endpoint.generation ?? endpoint.created_at;
 
     // Reading subscriber receives endpoint_deleted cleanly and closes
-    const readingRes = __test.handleSse(endpoint.id, 4096, 16384, 50);
+    const readingRes = __test.handleSse(endpoint.id, gen, 4096, 16384, 50);
     const reader = readingRes.body!.getReader();
     const decoder = new TextDecoder();
     const readyChunk = await reader.read();
     expect(decoder.decode(readyChunk.value)).toContain("event: ready");
 
     // Stalled subscriber holds buffered bytes and does not read
-    const stalledRes = __test.handleSse(endpoint.id, 4096, 16384, 40);
-    __test.broadcast(endpoint.id, { type: "endpoint_deleted" });
-    __test.closeSubscribers(endpoint.id);
+    const stalledRes = __test.handleSse(endpoint.id, gen, 4096, 16384, 40);
+    __test.broadcast(endpoint.id, gen, { type: "endpoint_deleted" }, true);
+    __test.closeSubscribers(endpoint.id, gen);
+
+    // Both streams count toward subscriber cap while draining
+    expect(__test.getTotalSubscribers()).toBe(2);
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(2);
 
     // Reading subscriber receives the terminal endpoint_deleted event and then EOF
     const deletedChunk = await reader.read();
@@ -951,23 +957,96 @@ describe("security hardening", () => {
     const eofChunk = await reader.read();
     expect(eofChunk.done).toBe(true);
 
-    // Stalled subscriber stays accounted in global buffered bytes until drain timeout aborts it
+    // Stalled subscriber stays accounted in global buffered bytes & connection count until drain timeout aborts it
+    expect(__test.getTotalSubscribers()).toBe(1);
     expect(__test.getTotalSseBufferedBytes()).toBeGreaterThan(0);
     await new Promise((r) => setTimeout(r, 80));
+    expect(__test.getTotalSubscribers()).toBe(0);
     expect(__test.getTotalSseBufferedBytes()).toBe(0);
     const stalledReader = stalledRes.body!.getReader();
     await expect(stalledReader.read()).rejects.toThrow("Endpoint closed");
   });
 
-  it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {
+  it("reserves SSE headroom so endpoint_deleted still delivers on a saturated queue", async () => {
     const { endpoint } = await __test.createEndpoint();
-    // Stream 1 buffers ~180 bytes of a 200-byte global budget
-    const stream1 = __test.handleSse(endpoint.id, 1024, 200);
-    __test.broadcast(endpoint.id, { type: "request", payload: "a".repeat(130) });
+    const gen = endpoint.generation ?? endpoint.created_at;
+    // 512-byte budget reserves 128 bytes for terminal event (normal limit = 384 bytes)
+    const sseRes = __test.handleSse(endpoint.id, gen, 512, 512, 100);
+    // Fill near the 384-byte normal limit (ready is 24 bytes; add 340 bytes -> 364 bytes)
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "z".repeat(300) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
 
-    // Stream 2's initial ready event pushes total buffered bytes over 200 -> aborts immediately
-    const stream2 = __test.handleSse(endpoint.id, 1024, 200);
+    // Terminal event uses reserved headroom and delivers cleanly without aborting
+    __test.broadcast(endpoint.id, gen, { type: "endpoint_deleted" }, true);
+    __test.closeSubscribers(endpoint.id, gen);
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let combined = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      combined += decoder.decode(value);
+    }
+    expect(combined).toContain('"type":"endpoint_deleted"');
+  });
+
+  it("isolates SSE broadcasts by endpoint generation across delete and recreate", async () => {
+    const { endpoint: oldEndpoint } = await __test.createEndpoint({ secure: true });
+    const oldGen = oldEndpoint.generation ?? oldEndpoint.created_at;
+    await __test.deleteEndpoint(oldEndpoint.id);
+
+    const { endpoint: newEndpoint } = await __test.createEndpoint({ id: oldEndpoint.id, secure: false });
+    const newGen = newEndpoint.generation ?? newEndpoint.created_at;
+    expect(newGen).not.toBe(oldGen);
+
+    const sseRes = __test.handleSse(newEndpoint.id, newGen, 4096, 16384);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const readyChunk = await reader.read();
+    expect(decoder.decode(readyChunk.value)).toContain("event: ready");
+
+    // Delayed broadcast from the old protected generation must NOT reach the new public subscriber
+    __test.broadcast(oldEndpoint.id, oldGen, { type: "request", secret: "old-protected-data" });
+    __test.broadcast(newEndpoint.id, newGen, { type: "request", marker: "new-public-data" });
+
+    const nextChunk = await reader.read();
+    const text = decoder.decode(nextChunk.value);
+    expect(text).toContain("new-public-data");
+    expect(text).not.toContain("old-protected-data");
+    await reader.cancel();
+  });
+
+  it("supports bounded batch request lookup via ?ids= with size truncation header", async () => {
+    const { endpoint, accessKey } = await __test.createEndpoint({ secure: true });
+    // Two 512KB NUL-filled bodies expand to ~3MB each (~6MB combined > 4MB batch cap)
+    const heavy = "\u0000".repeat(512 * 1024);
+    await appRequest(`/${endpoint.id}`, { method: "POST", body: heavy });
+    await appRequest(`/${endpoint.id}`, { method: "POST", body: heavy });
+    const meta = await (await __test.handleEndpointMetadata(endpoint.id)).json();
+    const ids = meta.requests.map((r: { id: number }) => r.id);
+
+    const batchRes = await appRequest(`/api/endpoints/${endpoint.id}/requests?ids=${ids.join(",")}`, {
+      headers: { "x-access-key": accessKey ?? "" },
+    });
+    expect(batchRes.status).toBe(200);
+    expect(batchRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(batchRes.headers.get("X-Batch-Truncated")).toBe("true");
+    const items = await batchRes.json();
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe(ids[0]);
+  });
+
+  it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const gen = endpoint.generation ?? endpoint.created_at;
+    // Stream 1 buffers ~140 bytes of a 200-byte global budget (normal limit = 150)
+    const stream1 = __test.handleSse(endpoint.id, gen, 1024, 200);
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "a".repeat(80) });
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+
+    // Stream 2's initial ready event pushes total buffered bytes over effective global limit -> aborts immediately
+    const stream2 = __test.handleSse(endpoint.id, gen, 1024, 200);
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
     const reader2 = stream2.body!.getReader();
     await expect(reader2.read()).rejects.toThrow("SSE buffer limit exceeded");
