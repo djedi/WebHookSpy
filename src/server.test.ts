@@ -9,6 +9,7 @@ import {
   escapeHtml,
   generateAccessKey,
   isValidEndpointId,
+  normalizeIp,
   rateLimitResponse,
   resolveClientIp,
   __test,
@@ -526,7 +527,7 @@ describe("internal handlers", () => {
       requestIP() {
         return { address: "1.2.3.4" };
       },
-    } as unknown as Server;
+    } as unknown as Server<undefined>;
     const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("text/html");
@@ -575,7 +576,7 @@ describe("security hardening", () => {
     });
     const mockServer = {
       requestIP: () => ({ address: "127.0.0.1" }),
-    } as unknown as Server;
+    } as unknown as Server<undefined>;
     const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
     const html = await response.text();
     expect(html).not.toContain("<img");
@@ -654,19 +655,36 @@ describe("security hardening", () => {
     expect(existing.status).toBe(200);
   });
 
-  it("enforces per-endpoint SSE subscriber limit", async () => {
-    const { endpoint } = await __test.createEndpoint();
+  it("enforces per-client and per-endpoint SSE subscriber limits", async () => {
+    const { endpoint: ep1 } = await __test.createEndpoint();
+    const { endpoint: ep2 } = await __test.createEndpoint();
     const openStreams: Response[] = [];
     try {
-      for (let i = 0; i < 50; i++) {
-        const res = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
-        expect(res.status).toBe(200);
-        openStreams.push(res);
+      // Single client IP is capped at 20 concurrent streams even across multiple endpoints
+      for (let i = 0; i < 10; i++) {
+        const r1 = await appRequest(`/api/endpoints/${ep1.id}/stream`);
+        const r2 = await appRequest(`/api/endpoints/${ep2.id}/stream`);
+        expect(r1.status).toBe(200);
+        expect(r2.status).toBe(200);
+        openStreams.push(r1, r2);
       }
-      const blocked = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
-      expect(blocked.status).toBe(429);
+      const clientBlocked = await appRequest(`/api/endpoints/${ep1.id}/stream`);
+      expect(clientBlocked.status).toBe(429);
     } finally {
       await Promise.all(openStreams.map((res) => res.body?.cancel()));
+    }
+
+    // Distinct clients hitting the same endpoint are capped at 50 per endpoint
+    const endpointStreams: Response[] = [];
+    const gen = ep1.generation ?? ep1.created_at;
+    try {
+      for (let i = 0; i < 50; i++) {
+        endpointStreams.push(__test.handleSse(ep1.id, gen, 4096, 1024 * 1024, 50, `198.51.100.${i + 1}`));
+      }
+      const endpointBlocked = await appRequest(`/api/endpoints/${ep1.id}/stream`);
+      expect(endpointBlocked.status).toBe(429);
+    } finally {
+      await Promise.all(endpointStreams.map((res) => res.body?.cancel()));
     }
   });
 
@@ -707,7 +725,7 @@ describe("security hardening", () => {
     });
     const mockServer = {
       requestIP: () => ({ address: "127.0.0.1" }),
-    } as unknown as Server;
+    } as unknown as Server<undefined>;
 
     const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
     expect(response.status).toBe(200);
@@ -864,8 +882,9 @@ describe("security hardening", () => {
     const jobs = [startJob(), startJob(), startJob(), startJob(), startJob()];
     expect(maxRunning).toBe(4);
 
-    // Release one active job and immediately submit a new arrival during handoff
+    // Release one active job, yield so finally transfers the slot to the waiter, then submit a new arrival
     releases.shift()!();
+    await Promise.resolve();
     jobs.push(startJob());
 
     while (releases.length > 0) {
@@ -874,6 +893,31 @@ describe("security hardening", () => {
     }
     await Promise.all(jobs);
     expect(maxRunning).toBe(4);
+  });
+
+  it("caches verified access keys per generation so valid tabs are not throttled while invalid attempts remain limited", async () => {
+    const { endpoint, accessKey } = await __test.createEndpoint({ secure: true });
+    // 35 consecutive valid requests succeed without tripping the 30/min Argon2id auth limiter
+    for (let i = 0; i < 35; i++) {
+      const res = await appRequest(`/api/endpoints/${endpoint.id}`, {
+        headers: { "x-access-key": accessKey ?? "" },
+      });
+      expect(res.status).toBe(200);
+    }
+  });
+
+  it("reclaims expired SSE streams and frees subscriber slots", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const gen = endpoint.generation ?? endpoint.created_at;
+    const pastExpiry = Date.now() - 1000;
+    const stream = __test.handleSse(endpoint.id, gen, 4096, 16384, 30, "198.51.100.1", pastExpiry);
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+
+    __test.reclaimExpiredGenerations(Date.now());
+    await new Promise((r) => setTimeout(r, 60));
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
+    expect(__test.getTotalSubscribers()).toBe(0);
+    await stream.body?.cancel().catch(() => {});
   });
 
   it("fetches a single captured request by ID with access-key enforcement and no-store caching", async () => {
@@ -929,6 +973,15 @@ describe("security hardening", () => {
       headers: { "x-forwarded-for": "203.0.113.10, not-an-ip" },
     });
     expect(resolveClientIp(mixedMalformedReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
+
+    // Canonicalize IPv6 addresses across expanded/compressed representations
+    const ipv6Req = new Request("http://localhost/api/endpoints", {
+      headers: { "x-forwarded-for": "2001:0DB8:0000:0000:0000:0000:0000:0042" },
+    });
+    expect(
+      resolveClientIp(ipv6Req, "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1")
+    ).toBe("2001:db8::42");
+    expect(normalizeIp("0:0:0:0:0:ffff:127.0.0.1")).toBe("127.0.0.1");
   });
 
   it("delivers endpoint_deleted to reading SSE subscribers, counts draining streams in caps, and aborts stalled subscribers after drain timeout", async () => {
@@ -1128,7 +1181,7 @@ describe("security hardening", () => {
     });
     const mockServer = {
       requestIP: () => ({ address: "127.0.0.1" }),
-    } as unknown as Server;
+    } as unknown as Server<undefined>;
 
     const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
     expect(response.status).toBe(404);

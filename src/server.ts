@@ -4,7 +4,7 @@ import fs from "fs/promises";
 import { isIP } from "net";
 import { fileURLToPath } from "url";
 import path from "path";
-import { createStorageAdapter, EndpointMissingError } from "./storage";
+import { createStorageAdapter, EndpointMissingError, EXPIRATION_MS } from "./storage";
 import type { EndpointRow, RequestRecord } from "./storage";
 
 // Path setup
@@ -32,6 +32,7 @@ type SerializableRequest = {
 
 type Subscriber = {
   endpointId: string;
+  clientIp: string;
   send: (payload: string, isTerminal?: boolean) => void;
   close: () => void;
   getQueuedBytes: () => number;
@@ -50,6 +51,7 @@ export const MAX_RATE_LIMIT_ENTRIES = 10_000;
 
 // SSE limits
 const MAX_SUBSCRIBERS_PER_ENDPOINT = 50;
+const MAX_SUBSCRIBERS_PER_CLIENT = 20;
 const MAX_TOTAL_SUBSCRIBERS = 1_000;
 const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_SSE_BUFFER_BYTES = 32 * 1024 * 1024;
@@ -58,6 +60,8 @@ const SSE_DRAIN_TIMEOUT_MS = 1_000;
 const SSE_TERMINAL_RESERVE_BYTES = 128;
 const MAX_BATCH_REQUEST_IDS = 20;
 const MAX_BATCH_RESPONSE_BYTES = 16 * 1024 * 1024;
+const VERIFIED_KEY_CACHE_TTL_MS = 60_000;
+const MAX_VERIFIED_KEY_CACHE_ENTRIES = 1_000;
 
 // Password hashing / verification concurrency limits (Argon2id uses ~64MiB per job)
 const MAX_CONCURRENT_PASSWORD_OPS = 4;
@@ -96,10 +100,88 @@ async function runPasswordOp<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function normalizeIp(ip: string): string {
-  const trimmed = ip.trim();
+function canonicalizeIpv6(ip: string): string {
+  const lower = ip.toLowerCase();
+  const [leftRaw, rightRaw] = lower.split("::");
+  const parsePart = (part: string): number[] => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const groups: number[] = [];
+    for (const token of tokens) {
+      if (token.includes(".")) {
+        const octets = token.split(".").map(Number);
+        groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        groups.push(parseInt(token, 16));
+      }
+    }
+    return groups;
+  };
+
+  let groups: number[];
+  if (rightRaw !== undefined) {
+    const left = parsePart(leftRaw);
+    const right = parsePart(rightRaw);
+    const missing = 8 - left.length - right.length;
+    groups = [...left, ...new Array<number>(Math.max(0, missing)).fill(0), ...right];
+  } else {
+    groups = parsePart(leftRaw);
+  }
+  if (groups.length !== 8) return lower;
+
+  // Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d)
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+  }
+
+  // RFC 5952 longest run of >= 2 zero groups
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+
+  const hex = groups.map((g) => g.toString(16));
+  if (bestLen < 2) return hex.join(":");
+  const before = hex.slice(0, bestStart).join(":");
+  const after = hex.slice(bestStart + bestLen).join(":");
+  return `${before}::${after}`;
+}
+
+export function normalizeIp(ip: string): string {
+  let trimmed = ip.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    trimmed = trimmed.slice(1, -1);
+  }
+  const zoneIdx = trimmed.indexOf("%");
+  if (zoneIdx !== -1) {
+    trimmed = trimmed.slice(0, zoneIdx);
+  }
   if (trimmed.toLowerCase().startsWith("::ffff:")) {
-    return trimmed.slice(7);
+    const mapped = trimmed.slice(7);
+    if (isIP(mapped) === 4) return mapped;
+  }
+  if (isIP(trimmed) === 6) {
+    return canonicalizeIpv6(trimmed);
   }
   return trimmed;
 }
@@ -127,8 +209,14 @@ function parseTrustedProxies(raw: string | undefined): Set<string> {
   const result = new Set<string>();
   if (!raw) return result;
   for (const token of raw.split(",")) {
-    const trimmed = token.trim().toLowerCase();
-    if (trimmed) result.add(trimmed);
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (lower === "loopback" || lower === "private") {
+      result.add(lower);
+    } else {
+      result.add(normalizeIp(trimmed).toLowerCase());
+    }
   }
   return result;
 }
@@ -187,6 +275,8 @@ const subscribers = new Map<string, Set<Subscriber>>();
 const drainingSubscribers = new Set<Subscriber>();
 const deletedGenerations = new Map<string, number>();
 const clearedUpToId = new Map<string, number>();
+const generationExpiry = new Map<string, number>();
+const verifiedKeyCache = new Map<string, { expiresAt: number; genKey: string }>();
 let lastCleanup = 0;
 
 const encoder = new TextEncoder();
@@ -295,6 +385,20 @@ function isEndpointProtected(endpoint: EndpointRow): boolean {
   return endpoint.password_hash !== null;
 }
 
+function hashVerifiedKeyCache(genKey: string, accessKey: string): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(genKey);
+  hasher.update("\0");
+  hasher.update(accessKey);
+  return hasher.digest("hex");
+}
+
+function invalidateVerifiedKeyCacheForGeneration(genKey: string): void {
+  for (const [digest, entry] of verifiedKeyCache) {
+    if (entry.genKey === genKey) verifiedKeyCache.delete(digest);
+  }
+}
+
 async function verifyEndpointAccess(
   endpoint: EndpointRow,
   queryKey: string | undefined,
@@ -308,6 +412,14 @@ async function verifyEndpointAccess(
   if (!accessKey) {
     set.status = 401;
     return { error: "Access key required", protected: true };
+  }
+
+  const genKey = subscriberKey(endpoint.id, endpoint.generation ?? endpoint.created_at);
+  const cacheDigest = hashVerifiedKeyCache(genKey, accessKey);
+  const now = Date.now();
+  const cached = verifiedKeyCache.get(cacheDigest);
+  if (cached && cached.expiresAt > now) {
+    return null;
   }
 
   const rateCheck = checkRateLimit(authLimiter, clientIp, RATE_LIMIT_MAX_AUTH_ATTEMPTS);
@@ -331,6 +443,16 @@ async function verifyEndpointAccess(
     throw error;
   }
 
+  if (verifiedKeyCache.size >= MAX_VERIFIED_KEY_CACHE_ENTRIES) {
+    for (const [digest, entry] of verifiedKeyCache) {
+      if (entry.expiresAt <= now) verifiedKeyCache.delete(digest);
+    }
+    if (verifiedKeyCache.size >= MAX_VERIFIED_KEY_CACHE_ENTRIES) {
+      const oldest = verifiedKeyCache.keys().next().value;
+      if (oldest !== undefined) verifiedKeyCache.delete(oldest);
+    }
+  }
+  verifiedKeyCache.set(cacheDigest, { expiresAt: now + VERIFIED_KEY_CACHE_TTL_MS, genKey });
   return null;
 }
 
@@ -376,10 +498,28 @@ function mapRequest(row: RequestRecord): SerializableRequest {
   };
 }
 
+function reclaimExpiredGenerations(now = Date.now()): void {
+  for (const [genKey, expiresAt] of generationExpiry) {
+    if (now >= expiresAt) {
+      generationExpiry.delete(genKey);
+      clearedUpToId.delete(genKey);
+      invalidateVerifiedKeyCacheForGeneration(genKey);
+      const sepIdx = genKey.indexOf(":");
+      if (sepIdx > 0) {
+        const endpointId = genKey.slice(0, sepIdx);
+        const generation = genKey.slice(sepIdx + 1);
+        broadcast(endpointId, generation, { type: "endpoint_deleted" }, true);
+        closeSubscribers(endpointId, generation);
+      }
+    }
+  }
+}
+
 function maybeCleanupExpired(): void {
   const now = Date.now();
   if (now - lastCleanup < 60_000) return;
   lastCleanup = now;
+  reclaimExpiredGenerations(now);
   storage.cleanupExpired().catch((error) => {
     console.error("Failed to clean up expired storage records", error);
   });
@@ -397,6 +537,19 @@ function getEndpointSubscriberCount(endpointId: string): number {
   }
   for (const sub of drainingSubscribers) {
     if (sub.endpointId === endpointId) count++;
+  }
+  return count;
+}
+
+function getClientSubscriberCount(clientIp: string): number {
+  let count = 0;
+  for (const set of subscribers.values()) {
+    for (const sub of set) {
+      if (sub.clientIp === clientIp) count++;
+    }
+  }
+  for (const sub of drainingSubscribers) {
+    if (sub.clientIp === clientIp) count++;
   }
   return count;
 }
@@ -486,6 +639,10 @@ const cleanupTimer = setInterval(() => {
   for (const [genKey, expiresAt] of deletedGenerations) {
     if (now > expiresAt) deletedGenerations.delete(genKey);
   }
+  for (const [digest, entry] of verifiedKeyCache) {
+    if (now >= entry.expiresAt) verifiedKeyCache.delete(digest);
+  }
+  reclaimExpiredGenerations(now);
 }, 60_000);
 cleanupTimer.unref();
 
@@ -631,10 +788,10 @@ async function handleWebhookCapture(
     throw error;
   }
 
-  await Promise.all([storage.refreshExpiration(endpoint.id), storage.pruneRequests(endpoint.id)]);
-
   const generation = endpoint.generation ?? endpoint.created_at;
   const genKey = subscriberKey(endpoint.id, generation);
+  generationExpiry.set(genKey, Date.now() + EXPIRATION_MS);
+
   // Skip broadcasting if a concurrent clear already wiped up through this request ID
   if (row.id > (clearedUpToId.get(genKey) ?? 0)) {
     const mapped = mapRequest(row);
@@ -750,7 +907,9 @@ function handleSse(
   generation: string,
   maxBufferBytes = MAX_SSE_BUFFER_BYTES,
   maxTotalBufferBytes = MAX_TOTAL_SSE_BUFFER_BYTES,
-  drainTimeoutMs = SSE_DRAIN_TIMEOUT_MS
+  drainTimeoutMs = SSE_DRAIN_TIMEOUT_MS,
+  clientIp = "unknown",
+  expiresAtMs = Date.now() + EXPIRATION_MS
 ): Response {
   let subscriber: Subscriber | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -759,6 +918,8 @@ function handleSse(
   let draining = false;
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
   const streamReserve = Math.min(SSE_TERMINAL_RESERVE_BYTES, Math.floor(maxBufferBytes / 4));
+  const genKey = subscriberKey(endpointId, generation);
+  generationExpiry.set(genKey, Math.max(generationExpiry.get(genKey) ?? 0, expiresAtMs));
 
   const cleanup = () => {
     if (heartbeat) {
@@ -856,6 +1017,7 @@ function handleSse(
         };
         subscriber = {
           endpointId,
+          clientIp,
           send,
           close: drainAndClose,
           getQueuedBytes,
@@ -904,6 +1066,8 @@ export const __test = {
     drainingSubscribers.clear();
     deletedGenerations.clear();
     clearedUpToId.clear();
+    generationExpiry.clear();
+    verifiedKeyCache.clear();
     lastCleanup = 0;
     return storage.clearAll();
   },
@@ -911,6 +1075,7 @@ export const __test = {
   handleSse,
   broadcast,
   closeSubscribers,
+  reclaimExpiredGenerations,
   deleteEndpoint: (id: string) => storage.deleteEndpoint(id),
   getSubscriberCount: (id: string) => getEndpointSubscriberCount(id),
   getTotalSubscribers,
@@ -1407,15 +1572,29 @@ export function createApp() {
         }
 
         const endpointSubCount = getEndpointSubscriberCount(params.id);
+        const clientSubCount = getClientSubscriberCount(clientIp);
         if (
           endpointSubCount >= MAX_SUBSCRIBERS_PER_ENDPOINT ||
+          clientSubCount >= MAX_SUBSCRIBERS_PER_CLIENT ||
           getTotalSubscribers() >= MAX_TOTAL_SUBSCRIBERS
         ) {
           set.status = 429;
           return { error: "Too many active stream connections." };
         }
 
-        return handleSse(params.id, generation);
+        const parsedExpiry = Date.parse(currentEndpoint.expires_at);
+        const expiresAtMs = Number.isNaN(parsedExpiry)
+          ? Date.now() + EXPIRATION_MS
+          : parsedExpiry;
+        return handleSse(
+          params.id,
+          generation,
+          MAX_SSE_BUFFER_BYTES,
+          MAX_TOTAL_SSE_BUFFER_BYTES,
+          SSE_DRAIN_TIMEOUT_MS,
+          clientIp,
+          expiresAtMs
+        );
       },
       {
         params: t.Object({
@@ -1529,10 +1708,9 @@ export function createApp() {
 
         const generation = endpoint.generation ?? endpoint.created_at;
         const genKey = subscriberKey(endpoint.id, generation);
-        const latestBeforeClear = (await storage.getRequests(endpoint.id, 1))[0]?.id ?? 0;
-        let deleted: number;
+        let clearResult: { deleted: number; clearedUpToId: number };
         try {
-          deleted = await storage.deleteRequests(endpoint.id, generation);
+          clearResult = await storage.clearRequests(endpoint.id, generation);
         } catch (error) {
           if (error instanceof EndpointMissingError) {
             set.status = 404;
@@ -1540,16 +1718,24 @@ export function createApp() {
           }
           throw error;
         }
-        if (latestBeforeClear > 0) {
-          clearedUpToId.set(genKey, Math.max(clearedUpToId.get(genKey) ?? 0, latestBeforeClear));
+        const effectiveCutoff = Math.max(
+          clearedUpToId.get(genKey) ?? 0,
+          clearResult.clearedUpToId
+        );
+        if (effectiveCutoff > 0) {
+          clearedUpToId.set(genKey, effectiveCutoff);
+          generationExpiry.set(
+            genKey,
+            Math.max(generationExpiry.get(genKey) ?? 0, Date.parse(endpoint.expires_at) || Date.now() + EXPIRATION_MS)
+          );
         }
-        if (deleted > 0) {
+        if (clearResult.deleted > 0) {
           broadcast(endpoint.id, generation, {
             type: "requests_cleared",
-            clearedUpToId: clearedUpToId.get(genKey) ?? latestBeforeClear,
+            clearedUpToId: effectiveCutoff,
           });
         }
-        return { success: true, deleted };
+        return { success: true, deleted: clearResult.deleted, clearedUpToId: effectiveCutoff };
       },
       {
         params: t.Object({
@@ -1608,6 +1794,8 @@ export function createApp() {
           throw error;
         }
         clearedUpToId.delete(genKey);
+        generationExpiry.delete(genKey);
+        invalidateVerifiedKeyCacheForGeneration(genKey);
         broadcast(endpoint.id, generation, { type: "endpoint_deleted" }, true);
         closeSubscribers(endpoint.id, generation);
         return { success: true };

@@ -121,24 +121,13 @@ describe("SqliteAdapter", () => {
         const now = new Date().toISOString();
         rawDb.run(
           "INSERT INTO endpoints (id, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?)",
-          "legacy01",
-          now,
-          now,
-          "hashed-secret"
+          ["legacy01", now, now, "hashed-secret"]
         );
         rawDb.run(
           "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          "legacy01",
-          "POST",
-          "{}",
-          "secret-payload",
-          0,
-          null,
-          now,
-          "/legacy01",
-          "127.0.0.1"
+          ["legacy01", "POST", "{}", "secret-payload", 0, null, now, "/legacy01", "127.0.0.1"]
         );
-        rawDb.run("DELETE FROM endpoints WHERE id = ?", "legacy01");
+        rawDb.run("DELETE FROM endpoints WHERE id = ?", ["legacy01"]);
         rawDb.close();
 
         // Reopen with upgraded SqliteAdapter

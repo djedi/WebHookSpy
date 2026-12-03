@@ -239,4 +239,24 @@ describe("RedisAdapter", async () => {
     });
     expect(second.id).toBeGreaterThan(first.id);
   });
+
+  it("purges legacy orphaned requests and partial hashes before creating a replacement endpoint", async () => {
+    const rawRedis = (adapter as any).redis;
+    // Simulate legacy orphan requests + partial hash missing id/created_at
+    await rawRedis.hset("endpoint:redisep10", "expires_at", new Date().toISOString());
+    await rawRedis.zadd(
+      "requests:redisep10",
+      1,
+      JSON.stringify({ id: 1, endpoint_id: "redisep10", method: "POST", headers: "{}", body: "leaked-secret", truncated: 0, query: null, created_at: new Date().toISOString(), path: "/redisep10", ip: null })
+    );
+    await rawRedis.set("request_seq:redisep10", "5");
+
+    // Partial hash must be treated as missing
+    expect(await adapter.getEndpoint("redisep10")).toBeUndefined();
+
+    // Creating a new public endpoint must purge the legacy orphan keys
+    const created = await adapter.createEndpoint("redisep10", null);
+    expect(created.id).toBe("redisep10");
+    expect(await adapter.getRequests("redisep10")).toHaveLength(0);
+  });
 });

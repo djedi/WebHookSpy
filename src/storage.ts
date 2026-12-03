@@ -56,6 +56,10 @@ export interface StorageAdapter {
   getRequest(endpointId: string, requestId: number): Promise<RequestRecord | undefined>;
   deleteRequest(endpointId: string, requestId: number, expectedGeneration?: string): Promise<boolean>;
   deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number>;
+  clearRequests(
+    endpointId: string,
+    expectedGeneration?: string
+  ): Promise<{ deleted: number; clearedUpToId: number }>;
   pruneRequests(endpointId: string): Promise<void>;
   clearAll(): Promise<void>;
 }

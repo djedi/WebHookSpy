@@ -8,7 +8,9 @@ const requestsKey = (id: string) => `requests:${id}`;
 const seqKey = (id: string) => `request_seq:${id}`;
 
 const CREATE_ENDPOINT_IF_ABSENT_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 1 then
+if redis.call('EXISTS', KEYS[1]) == 1 and
+   redis.call('HEXISTS', KEYS[1], 'id') == 1 and
+   redis.call('HEXISTS', KEYS[1], 'created_at') == 1 then
   return {
     redis.call('HGET', KEYS[1], 'id'),
     redis.call('HGET', KEYS[1], 'created_at'),
@@ -17,6 +19,8 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
     redis.call('HGET', KEYS[1], 'generation')
   }
 end
+-- Purge any legacy orphaned requests, sequence, or partial endpoint hash before publishing
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
 redis.call('HSET', KEYS[1],
   'id', ARGV[1],
   'created_at', ARGV[2],
@@ -43,6 +47,13 @@ end
 local id = redis.call('INCR', KEYS[3])
 local payload = '{"id":' .. tostring(id) .. ARGV[4]
 redis.call('ZADD', KEYS[2], id, payload)
+local maxReqs = tonumber(ARGV[5])
+if maxReqs and maxReqs > 0 then
+  local count = redis.call('ZCARD', KEYS[2])
+  if count > maxReqs then
+    redis.call('ZREMRANGEBYRANK', KEYS[2], 0, count - maxReqs - 1)
+  end
+end
 redis.call('HSET', KEYS[1], 'expires_at', ARGV[2])
 local unix = tonumber(ARGV[3])
 redis.call('EXPIREAT', KEYS[1], unix)
@@ -97,20 +108,25 @@ return redis.call('ZREMRANGEBYSCORE', KEYS[2], ARGV[2], ARGV[2])
 const DELETE_REQUESTS_LUA = `
 local created = redis.call('HGET', KEYS[1], 'created_at')
 if not created then
-  return -1
+  return {-1, 0}
 end
 local gen = redis.call('HGET', KEYS[1], 'generation')
 if not gen or gen == '' then
   gen = created
 end
 if ARGV[1] ~= '' and gen ~= ARGV[1] then
-  return -1
+  return {-1, 0}
 end
 local count = redis.call('ZCARD', KEYS[2])
+local top = redis.call('ZREVRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local maxId = 0
+if top and #top >= 2 then
+  maxId = tonumber(top[2]) or 0
+end
 if count > 0 then
   redis.call('DEL', KEYS[2])
 end
-return count
+return {count, maxId}
 `;
 
 export class RedisAdapter implements StorageAdapter {
@@ -123,7 +139,7 @@ export class RedisAdapter implements StorageAdapter {
 
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
     const data = await this.redis.hgetall(endpointKey(id));
-    if (!data || Object.keys(data).length === 0) return undefined;
+    if (!data || !data.id || !data.created_at) return undefined;
     return {
       id: data.id,
       created_at: data.created_at,
@@ -141,8 +157,10 @@ export class RedisAdapter implements StorageAdapter {
 
     const result = (await this.redis.eval(
       CREATE_ENDPOINT_IF_ABSENT_LUA,
-      1,
+      3,
       endpointKey(id),
+      requestsKey(id),
+      seqKey(id),
       id,
       now.toISOString(),
       expiresAt.toISOString(),
@@ -213,6 +231,7 @@ export class RedisAdapter implements StorageAdapter {
       ip: data.ip,
     };
     const jsonSuffix = JSON.stringify(template).slice('{"id":0'.length);
+    const pruneLimit = data.expected_generation !== undefined ? MAX_REQUESTS_PER_ENDPOINT : 0;
     const result = await this.redis.eval(
       SAVE_REQUEST_LUA,
       3,
@@ -222,7 +241,8 @@ export class RedisAdapter implements StorageAdapter {
       data.expected_generation ?? "",
       newExpiresAt.toISOString(),
       String(unixSeconds),
-      jsonSuffix
+      jsonSuffix,
+      String(pruneLimit)
     );
     if (result === null || result === undefined) {
       throw new EndpointMissingError(data.endpoint_id);
@@ -266,6 +286,26 @@ export class RedisAdapter implements StorageAdapter {
     return Number(result) > 0;
   }
 
+  async clearRequests(
+    endpointId: string,
+    expectedGeneration?: string
+  ): Promise<{ deleted: number; clearedUpToId: number }> {
+    const result = (await this.redis.eval(
+      DELETE_REQUESTS_LUA,
+      2,
+      endpointKey(endpointId),
+      requestsKey(endpointId),
+      expectedGeneration ?? ""
+    )) as [number, number];
+    if (Number(result[0]) < 0) {
+      throw new EndpointMissingError(endpointId);
+    }
+    return {
+      deleted: Number(result[0]),
+      clearedUpToId: Number(result[1]),
+    };
+  }
+
   async deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number> {
     if (expectedGeneration === undefined) {
       const count = await this.redis.zcard(requestsKey(endpointId));
@@ -273,17 +313,8 @@ export class RedisAdapter implements StorageAdapter {
       if (count > 0) await this.redis.del(requestsKey(endpointId));
       return count;
     }
-    const result = await this.redis.eval(
-      DELETE_REQUESTS_LUA,
-      2,
-      endpointKey(endpointId),
-      requestsKey(endpointId),
-      expectedGeneration
-    );
-    if (Number(result) < 0) {
-      throw new EndpointMissingError(endpointId);
-    }
-    return Number(result);
+    const { deleted } = await this.clearRequests(endpointId, expectedGeneration);
+    return deleted;
   }
 
   async pruneRequests(endpointId: string): Promise<void> {

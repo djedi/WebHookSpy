@@ -450,6 +450,7 @@ noindex: true
       loading: true,
       error: "",
       stream: null,
+      hasConnectedOnce: false,
       urlCopied: false,
       isProtected: false,
       needsAuth: false,
@@ -595,6 +596,12 @@ noindex: true
         if (this.endpointDeleted) return;
         if (this.stream) this.stream.close();
         this.stream = new EventSource(`/api/endpoints/${this.endpointId}/stream${this.authQueryString()}`);
+        this.stream.addEventListener("ready", () => {
+          if (this.hasConnectedOnce && !this.endpointDeleted) {
+            this.reconcileAfterReconnect();
+          }
+          this.hasConnectedOnce = true;
+        });
         this.stream.onmessage = (event) => {
           const payload = JSON.parse(event.data);
           if (payload.type === "request") {
@@ -632,13 +639,8 @@ noindex: true
               this.selectedRequest = this.requests[0] || null;
             }
           } else if (payload.type === "requests_cleared") {
-            const maxLocalId = this.requests.reduce((max, r) => (r.id > max ? r.id : max), 0);
-            this.clearedUpToId = Math.max(this.clearedUpToId, payload.clearedUpToId || 0, maxLocalId);
-            this.clearGeneration++;
-            this.resetPendingQueue();
-            this.deletedRequestIds.clear();
-            this.requests = [];
-            this.selectedRequest = null;
+            const cutoff = typeof payload.clearedUpToId === "number" ? payload.clearedUpToId : 0;
+            this.applyClearedWatermark(cutoff);
           } else if (payload.type === "endpoint_deleted") {
             this.endpointDeleted = true;
             this.clearGeneration++;
@@ -657,6 +659,53 @@ noindex: true
           if (this.endpointDeleted) return;
           setTimeout(() => this.subscribe(), 1500);
         };
+      },
+      applyClearedWatermark(cutoffId) {
+        if (cutoffId > this.clearedUpToId) {
+          this.clearedUpToId = cutoffId;
+        }
+        this.requests = this.requests.filter((r) => r.id > this.clearedUpToId);
+        this.pendingRequestIds = this.pendingRequestIds.filter((id) => {
+          if (id <= this.clearedUpToId) {
+            this.pendingRetries.delete(id);
+            return false;
+          }
+          return true;
+        });
+        if (this.selectedRequest && this.selectedRequest.id <= this.clearedUpToId) {
+          this.selectedRequest = this.requests[0] || null;
+        }
+      },
+      async reconcileAfterReconnect() {
+        try {
+          const response = await fetch(`/api/endpoints/${this.endpointId}`, {
+            headers: this.authHeaders(),
+          });
+          if (response.status === 404) {
+            this.endpointDeleted = true;
+            this.resetPendingQueue();
+            this.requests = [];
+            this.selectedRequest = null;
+            this.error = "This endpoint has been deleted.";
+            if (this.stream) {
+              this.stream.close();
+              this.stream = null;
+            }
+            return;
+          }
+          if (!response.ok) return;
+          const payload = await response.json();
+          const snapshot = (payload.requests || []).filter(
+            (r) => r.id > this.clearedUpToId && !this.deletedRequestIds.has(r.id)
+          );
+          const selectedId = this.selectedRequest?.id;
+          this.requests = snapshot.sort((a, b) => b.id - a.id).slice(0, 100);
+          this.selectedRequest = selectedId
+            ? this.requests.find((r) => r.id === selectedId) || this.requests[0] || null
+            : this.requests[0] || null;
+        } catch {
+          // Ignore transient reconnect reconciliation errors
+        }
       },
       resetPendingQueue() {
         this.pendingRequestIds = [];
@@ -932,13 +981,13 @@ noindex: true
             const payload = await response.json().catch(() => ({}));
             throw new Error(payload.error || "Unable to clear requests.");
           }
-          const maxLocalId = this.requests.reduce((max, r) => (r.id > max ? r.id : max), 0);
-          this.clearedUpToId = Math.max(this.clearedUpToId, maxLocalId);
-          this.clearGeneration++;
-          this.resetPendingQueue();
-          this.deletedRequestIds.clear();
-          this.requests = [];
-          this.selectedRequest = null;
+          const payload = await response.json().catch(() => ({}));
+          if (typeof payload.clearedUpToId === "number") {
+            this.applyClearedWatermark(payload.clearedUpToId);
+          } else {
+            const maxLocalId = this.requests.reduce((max, r) => (r.id > max ? r.id : max), 0);
+            this.applyClearedWatermark(maxLocalId);
+          }
         } catch (error) {
           this.error = error.message || "Unable to clear requests.";
         } finally {

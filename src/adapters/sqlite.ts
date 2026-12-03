@@ -69,18 +69,14 @@ export class SqliteAdapter implements StorageAdapter {
     const generation = crypto.randomUUID();
     this.db.run(
       "INSERT OR IGNORE INTO endpoints (id, created_at, expires_at, password_hash, generation) VALUES (?, ?, ?, ?, ?)",
-      id,
-      now.toISOString(),
-      expiresAt.toISOString(),
-      passwordHash,
-      generation
+      [id, now.toISOString(), expiresAt.toISOString(), passwordHash, generation]
     );
     return (await this.getEndpoint(id))!;
   }
 
   async refreshExpiration(id: string): Promise<void> {
     const newExpiresAt = new Date(Date.now() + EXPIRATION_MS).toISOString();
-    this.db.run("UPDATE endpoints SET expires_at = ? WHERE id = ?", newExpiresAt, id);
+    this.db.run("UPDATE endpoints SET expires_at = ? WHERE id = ?", [newExpiresAt, id]);
   }
 
   private assertGeneration(id: string, expectedGeneration?: string): void {
@@ -99,8 +95,8 @@ export class SqliteAdapter implements StorageAdapter {
   async deleteEndpoint(id: string, expectedGeneration?: string): Promise<void> {
     const deleteTx = this.db.transaction(() => {
       this.assertGeneration(id, expectedGeneration);
-      this.db.run("DELETE FROM requests WHERE endpoint_id = ?", id);
-      this.db.run("DELETE FROM endpoints WHERE id = ?", id);
+      this.db.run("DELETE FROM requests WHERE endpoint_id = ?", [id]);
+      this.db.run("DELETE FROM endpoints WHERE id = ?", [id]);
     });
     deleteTx();
   }
@@ -109,28 +105,21 @@ export class SqliteAdapter implements StorageAdapter {
     const isoNow = new Date().toISOString();
     this.db.run(
       "DELETE FROM requests WHERE endpoint_id IN (SELECT id FROM endpoints WHERE expires_at <= ?)",
-      isoNow
+      [isoNow]
     );
-    this.db.run("DELETE FROM endpoints WHERE expires_at <= ?", isoNow);
+    this.db.run("DELETE FROM endpoints WHERE expires_at <= ?", [isoNow]);
   }
 
   async saveRequest(data: NewRequestData): Promise<RequestRecord> {
     const insertTx = this.db.transaction(() => {
       if (data.expected_generation !== undefined) {
-        const existing = this.db
-          .prepare<{ created_at: string; generation: string | null }, string>(
-            "SELECT created_at, generation FROM endpoints WHERE id = ? LIMIT 1"
-          )
-          .get(data.endpoint_id);
-        const currentGeneration = existing ? (existing.generation ?? existing.created_at) : undefined;
-        if (!existing || currentGeneration !== data.expected_generation) {
-          throw new EndpointMissingError(data.endpoint_id);
-        }
+        this.assertGeneration(data.endpoint_id, data.expected_generation);
       }
       const stmt = this.db.prepare(
         `INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
+      let insertedId: number;
       try {
         const result = stmt.run(
           data.endpoint_id,
@@ -143,7 +132,7 @@ export class SqliteAdapter implements StorageAdapter {
           data.path,
           data.ip
         );
-        return Number(result.lastInsertRowid);
+        insertedId = Number(result.lastInsertRowid);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (message.includes("FOREIGN KEY constraint failed")) {
@@ -151,6 +140,21 @@ export class SqliteAdapter implements StorageAdapter {
         }
         throw error;
       }
+
+      if (data.expected_generation !== undefined) {
+        const newExpiresAt = new Date(Date.now() + EXPIRATION_MS).toISOString();
+        this.db.run("UPDATE endpoints SET expires_at = ? WHERE id = ?", [
+          newExpiresAt,
+          data.endpoint_id,
+        ]);
+        this.db.run(
+          `DELETE FROM requests WHERE endpoint_id = ? AND id NOT IN (
+            SELECT id FROM requests WHERE endpoint_id = ? ORDER BY id DESC LIMIT ?
+          )`,
+          [data.endpoint_id, data.endpoint_id, MAX_REQUESTS_PER_ENDPOINT]
+        );
+      }
+      return insertedId;
     });
 
     const id = insertTx();
@@ -191,21 +195,34 @@ export class SqliteAdapter implements StorageAdapter {
       this.assertGeneration(endpointId, expectedGeneration);
       const result = this.db.run(
         "DELETE FROM requests WHERE endpoint_id = ? AND id = ?",
-        endpointId,
-        requestId
+        [endpointId, requestId]
       );
       return Number(result.changes) > 0;
     });
     return deleteTx();
   }
 
-  async deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number> {
+  async clearRequests(
+    endpointId: string,
+    expectedGeneration?: string
+  ): Promise<{ deleted: number; clearedUpToId: number }> {
     const clearTx = this.db.transaction(() => {
       this.assertGeneration(endpointId, expectedGeneration);
+      const maxRow = this.db
+        .prepare<{ max_id: number }, string>(
+          "SELECT COALESCE(MAX(id), 0) AS max_id FROM requests WHERE endpoint_id = ?"
+        )
+        .get(endpointId);
+      const clearedUpToId = Number(maxRow?.max_id ?? 0);
       const result = this.db.prepare("DELETE FROM requests WHERE endpoint_id = ?").run(endpointId);
-      return Number(result.changes ?? 0);
+      return { deleted: Number(result.changes ?? 0), clearedUpToId };
     });
     return clearTx();
+  }
+
+  async deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number> {
+    const { deleted } = await this.clearRequests(endpointId, expectedGeneration);
+    return deleted;
   }
 
   async pruneRequests(endpointId: string): Promise<void> {
@@ -213,9 +230,7 @@ export class SqliteAdapter implements StorageAdapter {
       `DELETE FROM requests WHERE endpoint_id = ? AND id NOT IN (
         SELECT id FROM requests WHERE endpoint_id = ? ORDER BY id DESC LIMIT ?
       )`,
-      endpointId,
-      endpointId,
-      MAX_REQUESTS_PER_ENDPOINT
+      [endpointId, endpointId, MAX_REQUESTS_PER_ENDPOINT]
     );
   }
 
