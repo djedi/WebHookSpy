@@ -137,6 +137,31 @@ describe("SqliteAdapter", () => {
         // Recreating the same ID as public must not expose old requests
         await migrated.createEndpoint("legacy01", null);
         expect((await migrated.getRequests("legacy01")).length).toBe(0);
+
+        // Also simulate a legacy DB where the replacement public endpoint ALREADY existed before upgrade
+        const rawDb2 = new Database(legacyDbPath, { create: true });
+        rawDb2.run("PRAGMA foreign_keys = OFF;");
+        const oldTime = "2026-01-01T00:00:00.000Z";
+        const newTime = "2026-01-02T00:00:00.000Z";
+        const futureTime = "2030-01-01T00:00:00.000Z";
+        rawDb2.run(
+          "INSERT INTO endpoints (id, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?)",
+          ["legacy02", newTime, futureTime, null]
+        );
+        rawDb2.run(
+          "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ["legacy02", "POST", "{}", "old-protected-leak", 0, null, oldTime, "/legacy02", "127.0.0.1"]
+        );
+        rawDb2.run(
+          "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ["legacy02", "POST", "{}", "new-public-capture", 0, null, newTime, "/legacy02", "127.0.0.1"]
+        );
+        rawDb2.close();
+
+        const migrated2 = new SqliteAdapter(legacyDbPath);
+        const remaining = await migrated2.getRequests("legacy02");
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0].body).toBe("new-public-capture");
       } finally {
         fs.rmSync(legacyDir, { recursive: true, force: true });
       }

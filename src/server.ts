@@ -244,13 +244,14 @@ export function resolveClientIp(
 
   const forwardedFor = request.headers.get("x-forwarded-for");
   if (forwardedFor) {
-    const rawHops = forwardedFor.split(",").map((entry) => normalizeIp(entry));
-    // Walk right-to-left: validate each hop in traversal order and stop at any malformed hop
+    const rawHops = forwardedFor.split(",").map((entry) => entry.trim());
+    // Walk right-to-left: validate raw hop syntax BEFORE canonicalizing, stopping at any malformed hop
     for (let i = rawHops.length - 1; i >= 0; i--) {
-      const hop = rawHops[i];
-      if (!hop || isIP(hop) === 0) {
+      const rawHop = rawHops[i];
+      if (!rawHop || rawHop.includes("%") || isIP(rawHop) === 0) {
         return normalizedSocket;
       }
+      const hop = normalizeIp(rawHop);
       if (!isTrustedProxy(hop, trusted)) {
         return hop;
       }
@@ -790,7 +791,10 @@ async function handleWebhookCapture(
 
   const generation = endpoint.generation ?? endpoint.created_at;
   const genKey = subscriberKey(endpoint.id, generation);
-  generationExpiry.set(genKey, Date.now() + EXPIRATION_MS);
+  // Only refresh process-local expiry if this generation already has active local state (streams/watermarks)
+  if (generationExpiry.has(genKey)) {
+    generationExpiry.set(genKey, Date.now() + EXPIRATION_MS);
+  }
 
   // Skip broadcasting if a concurrent clear already wiped up through this request ID
   if (row.id > (clearedUpToId.get(genKey) ?? 0)) {
@@ -934,6 +938,12 @@ function handleSse(
       removeSubscriber(endpointId, generation, subscriber);
       drainingSubscribers.delete(subscriber);
       subscriber = undefined;
+    }
+    const hasRemainingForGen =
+      (subscribers.get(genKey)?.size ?? 0) > 0 ||
+      Array.from(drainingSubscribers).some((s) => s.endpointId === endpointId);
+    if (!hasRemainingForGen && !clearedUpToId.has(genKey)) {
+      generationExpiry.delete(genKey);
     }
   };
 
@@ -1080,6 +1090,7 @@ export const __test = {
   getSubscriberCount: (id: string) => getEndpointSubscriberCount(id),
   getTotalSubscribers,
   getTotalSseBufferedBytes,
+  getGenerationExpiryCount: () => generationExpiry.size,
   runPasswordOp,
   PasswordQueueFullError,
   handleWebhookCapture: (
@@ -1250,7 +1261,17 @@ export function createApp() {
         if (authError) return authError;
 
         set.headers["Cache-Control"] = "no-store";
-        const rows = await storage.getRequests(params.id, 100);
+        const generation = endpoint.generation ?? endpoint.created_at;
+        let rows: RequestRecord[];
+        try {
+          rows = await storage.getRequests(params.id, 100, generation);
+        } catch (error) {
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
         return {
           id: endpoint.id,
           createdAt: endpoint.created_at,
@@ -1302,6 +1323,7 @@ export function createApp() {
         if (authError) return authError;
 
         set.headers["Cache-Control"] = "no-store";
+        const generation = endpoint.generation ?? endpoint.created_at;
 
         // Bounded batch lookup by comma-separated request IDs (used by compact SSE catch-up)
         if (query.ids) {
@@ -1318,17 +1340,25 @@ export function createApp() {
           const batch: SerializableRequest[] = [];
           let totalBytes = 2; // "[]"
           let truncatedBatch = false;
-          for (const reqId of parsedIds) {
-            const row = await storage.getRequest(endpoint.id, reqId);
-            if (!row) continue;
-            const mapped = mapRequest(row);
-            const itemBytes = encoder.encode(JSON.stringify(mapped)).byteLength + 1;
-            if (batch.length > 0 && totalBytes + itemBytes > MAX_BATCH_RESPONSE_BYTES) {
-              truncatedBatch = true;
-              break;
+          try {
+            for (const reqId of parsedIds) {
+              const row = await storage.getRequest(endpoint.id, reqId, generation);
+              if (!row) continue;
+              const mapped = mapRequest(row);
+              const itemBytes = encoder.encode(JSON.stringify(mapped)).byteLength + 1;
+              if (batch.length > 0 && totalBytes + itemBytes > MAX_BATCH_RESPONSE_BYTES) {
+                truncatedBatch = true;
+                break;
+              }
+              batch.push(mapped);
+              totalBytes += itemBytes;
             }
-            batch.push(mapped);
-            totalBytes += itemBytes;
+          } catch (error) {
+            if (error instanceof EndpointMissingError) {
+              set.status = 404;
+              return { error: "Endpoint not found" };
+            }
+            throw error;
           }
           if (truncatedBatch) {
             set.headers["X-Batch-Truncated"] = "true";
@@ -1336,7 +1366,16 @@ export function createApp() {
           return batch;
         }
 
-        const rows = await storage.getRequests(params.id, 100);
+        let rows: RequestRecord[];
+        try {
+          rows = await storage.getRequests(params.id, 100, generation);
+        } catch (error) {
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
         let requests = rows.map(mapRequest);
 
         if (query.method) {
@@ -1474,8 +1513,18 @@ export function createApp() {
         );
         if (authError) return authError;
 
+        const generation = endpoint.generation ?? endpoint.created_at;
         const requestId = Number(params.requestId);
-        const requestRow = await storage.getRequest(endpoint.id, requestId);
+        let requestRow: RequestRecord | undefined;
+        try {
+          requestRow = await storage.getRequest(endpoint.id, requestId, generation);
+        } catch (error) {
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
         if (!requestRow) {
           set.status = 404;
           return { error: "Request not found" };
@@ -1501,6 +1550,67 @@ export function createApp() {
             400: { description: "Invalid endpoint ID format" },
             401: { description: "Access key required for protected endpoint" },
             404: { description: "Endpoint or request not found" },
+          },
+        },
+      }
+    )
+
+    .get(
+      "/api/endpoints/:id/request-ids",
+      async ({ params, query, headers, clientIp, set }) => {
+        if (!isValidEndpointId(params.id)) {
+          set.status = 400;
+          return { error: "Invalid endpoint ID" };
+        }
+        const endpoint = await storage.getEndpoint(params.id);
+        if (!endpoint) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
+
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
+
+        const generation = endpoint.generation ?? endpoint.created_at;
+        let rows: RequestRecord[];
+        try {
+          rows = await storage.getRequests(endpoint.id, 100, generation);
+        } catch (error) {
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
+
+        set.headers["Cache-Control"] = "no-store";
+        return {
+          generation,
+          ids: rows.map((r) => r.id),
+        };
+      },
+      {
+        params: t.Object({
+          id: t.String({ pattern: "^[a-f0-9]{32}$", description: "32-character hex endpoint ID" }),
+        }),
+        query: t.Object({
+          key: t.Optional(t.String({ description: "Access key for protected endpoints" })),
+        }),
+        detail: {
+          tags: ["endpoints"],
+          summary: "Get retained request IDs for lightweight reconnect reconciliation",
+          description: "Returns the endpoint generation and up to 100 retained request IDs without request bodies.",
+          responses: {
+            200: { description: "Retained request IDs and generation" },
+            400: { description: "Invalid endpoint ID format" },
+            401: { description: "Access key required for protected endpoint" },
+            404: { description: "Endpoint not found" },
           },
         },
       }

@@ -49,13 +49,23 @@ export class SqliteAdapter implements StorageAdapter {
       );`
     );
     this.db.run("CREATE INDEX IF NOT EXISTS idx_requests_endpoint ON requests(endpoint_id);");
-    // Purge any legacy orphaned requests created before foreign keys were enabled
-    this.db.run("DELETE FROM requests WHERE endpoint_id NOT IN (SELECT id FROM endpoints);");
+    // Purge legacy orphaned requests and captures predating a recreated endpoint's creation timestamp
+    this.db.run(
+      `DELETE FROM requests
+       WHERE endpoint_id NOT IN (SELECT id FROM endpoints)
+          OR EXISTS (
+            SELECT 1 FROM endpoints e
+            WHERE e.id = requests.endpoint_id AND requests.created_at < e.created_at
+          );`
+    );
   }
 
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
-    const stmt = this.db.prepare<EndpointRow, string>("SELECT * FROM endpoints WHERE id = ? LIMIT 1");
-    const row = (stmt.get(id) as EndpointRow | null) ?? undefined;
+    const isoNow = new Date().toISOString();
+    const stmt = this.db.prepare<EndpointRow, [string, string]>(
+      "SELECT * FROM endpoints WHERE id = ? AND expires_at > ? LIMIT 1"
+    );
+    const row = (stmt.get(id, isoNow) as EndpointRow | null) ?? undefined;
     if (!row) return undefined;
     return {
       ...row,
@@ -65,27 +75,40 @@ export class SqliteAdapter implements StorageAdapter {
 
   async createEndpoint(id: string, passwordHash: string | null): Promise<EndpointRow> {
     const now = new Date();
+    const isoNow = now.toISOString();
     const expiresAt = new Date(now.getTime() + EXPIRATION_MS);
     const generation = crypto.randomUUID();
-    this.db.run(
-      "INSERT OR IGNORE INTO endpoints (id, created_at, expires_at, password_hash, generation) VALUES (?, ?, ?, ?, ?)",
-      [id, now.toISOString(), expiresAt.toISOString(), passwordHash, generation]
-    );
+    const createTx = this.db.transaction(() => {
+      // Remove any expired row with the same ID before inserting a fresh generation
+      this.db.run("DELETE FROM endpoints WHERE id = ? AND expires_at <= ?", [id, isoNow]);
+      this.db.run(
+        "INSERT OR IGNORE INTO endpoints (id, created_at, expires_at, password_hash, generation) VALUES (?, ?, ?, ?, ?)",
+        [id, isoNow, expiresAt.toISOString(), passwordHash, generation]
+      );
+    });
+    createTx();
     return (await this.getEndpoint(id))!;
   }
 
   async refreshExpiration(id: string): Promise<void> {
-    const newExpiresAt = new Date(Date.now() + EXPIRATION_MS).toISOString();
-    this.db.run("UPDATE endpoints SET expires_at = ? WHERE id = ?", [newExpiresAt, id]);
+    const now = Date.now();
+    const isoNow = new Date(now).toISOString();
+    const newExpiresAt = new Date(now + EXPIRATION_MS).toISOString();
+    this.db.run("UPDATE endpoints SET expires_at = ? WHERE id = ? AND expires_at > ?", [
+      newExpiresAt,
+      id,
+      isoNow,
+    ]);
   }
 
   private assertGeneration(id: string, expectedGeneration?: string): void {
     if (expectedGeneration === undefined) return;
+    const isoNow = new Date().toISOString();
     const existing = this.db
-      .prepare<{ created_at: string; generation: string | null }, string>(
-        "SELECT created_at, generation FROM endpoints WHERE id = ? LIMIT 1"
+      .prepare<{ created_at: string; generation: string | null }, [string, string]>(
+        "SELECT created_at, generation FROM endpoints WHERE id = ? AND expires_at > ? LIMIT 1"
       )
-      .get(id);
+      .get(id, isoNow);
     const currentGeneration = existing ? (existing.generation ?? existing.created_at) : undefined;
     if (!existing || currentGeneration !== expectedGeneration) {
       throw new EndpointMissingError(id);
@@ -172,18 +195,34 @@ export class SqliteAdapter implements StorageAdapter {
     };
   }
 
-  async getRequests(endpointId: string, limit = 100): Promise<RequestRecord[]> {
-    const stmt = this.db.prepare<RequestRecord, [string, number]>(
-      `SELECT * FROM requests WHERE endpoint_id = ? ORDER BY id DESC LIMIT ?`
-    );
-    return stmt.all(endpointId, limit) as RequestRecord[];
+  async getRequests(
+    endpointId: string,
+    limit = 100,
+    expectedGeneration?: string
+  ): Promise<RequestRecord[]> {
+    const readTx = this.db.transaction(() => {
+      this.assertGeneration(endpointId, expectedGeneration);
+      const stmt = this.db.prepare<RequestRecord, [string, number]>(
+        `SELECT * FROM requests WHERE endpoint_id = ? ORDER BY id DESC LIMIT ?`
+      );
+      return stmt.all(endpointId, limit) as RequestRecord[];
+    });
+    return readTx();
   }
 
-  async getRequest(endpointId: string, requestId: number): Promise<RequestRecord | undefined> {
-    const stmt = this.db.prepare<RequestRecord, [string, number]>(
-      "SELECT * FROM requests WHERE endpoint_id = ? AND id = ? LIMIT 1"
-    );
-    return (stmt.get(endpointId, requestId) as RequestRecord | null) ?? undefined;
+  async getRequest(
+    endpointId: string,
+    requestId: number,
+    expectedGeneration?: string
+  ): Promise<RequestRecord | undefined> {
+    const readTx = this.db.transaction(() => {
+      this.assertGeneration(endpointId, expectedGeneration);
+      const stmt = this.db.prepare<RequestRecord, [string, number]>(
+        "SELECT * FROM requests WHERE endpoint_id = ? AND id = ? LIMIT 1"
+      );
+      return (stmt.get(endpointId, requestId) as RequestRecord | null) ?? undefined;
+    });
+    return readTx();
   }
 
   async deleteRequest(

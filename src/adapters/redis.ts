@@ -129,6 +129,36 @@ end
 return {count, maxId}
 `;
 
+const GET_REQUESTS_LUA = `
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
+  return nil
+end
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
+  return nil
+end
+return redis.call('ZREVRANGE', KEYS[2], 0, tonumber(ARGV[2]) - 1)
+`;
+
+const GET_REQUEST_LUA = `
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
+  return nil
+end
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
+  return nil
+end
+return redis.call('ZRANGEBYSCORE', KEYS[2], ARGV[2], ARGV[2])
+`;
+
 export class RedisAdapter implements StorageAdapter {
   private redis: Redis;
 
@@ -253,13 +283,49 @@ export class RedisAdapter implements StorageAdapter {
     };
   }
 
-  async getRequests(endpointId: string, limit = 100): Promise<RequestRecord[]> {
-    const items = await this.redis.zrevrange(requestsKey(endpointId), 0, limit - 1);
+  async getRequests(
+    endpointId: string,
+    limit = 100,
+    expectedGeneration?: string
+  ): Promise<RequestRecord[]> {
+    if (expectedGeneration === undefined) {
+      const items = await this.redis.zrevrange(requestsKey(endpointId), 0, limit - 1);
+      return items.map((item) => JSON.parse(item) as RequestRecord);
+    }
+    const items = (await this.redis.eval(
+      GET_REQUESTS_LUA,
+      2,
+      endpointKey(endpointId),
+      requestsKey(endpointId),
+      expectedGeneration,
+      String(limit)
+    )) as string[] | null;
+    if (items === null) {
+      throw new EndpointMissingError(endpointId);
+    }
     return items.map((item) => JSON.parse(item) as RequestRecord);
   }
 
-  async getRequest(endpointId: string, requestId: number): Promise<RequestRecord | undefined> {
-    const items = await this.redis.zrangebyscore(requestsKey(endpointId), requestId, requestId);
+  async getRequest(
+    endpointId: string,
+    requestId: number,
+    expectedGeneration?: string
+  ): Promise<RequestRecord | undefined> {
+    if (expectedGeneration === undefined) {
+      const items = await this.redis.zrangebyscore(requestsKey(endpointId), requestId, requestId);
+      return items.length ? (JSON.parse(items[0]) as RequestRecord) : undefined;
+    }
+    const items = (await this.redis.eval(
+      GET_REQUEST_LUA,
+      2,
+      endpointKey(endpointId),
+      requestsKey(endpointId),
+      expectedGeneration,
+      String(requestId)
+    )) as string[] | null;
+    if (items === null) {
+      throw new EndpointMissingError(endpointId);
+    }
     return items.length ? (JSON.parse(items[0]) as RequestRecord) : undefined;
   }
 

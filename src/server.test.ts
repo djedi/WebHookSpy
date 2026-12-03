@@ -974,6 +974,12 @@ describe("security hardening", () => {
     });
     expect(resolveClientIp(mixedMalformedReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
 
+    // Reject malformed suffix with '%' before canonicalization (must NOT strip %junk and trust earlier hop)
+    const zoneSuffixReq = new Request("http://localhost/api/endpoints", {
+      headers: { "x-forwarded-for": "203.0.113.10, 172.28.0.2%junk" },
+    });
+    expect(resolveClientIp(zoneSuffixReq, "172.28.0.2", "172.28.0.2")).toBe("172.28.0.2");
+
     // Canonicalize IPv6 addresses across expanded/compressed representations
     const ipv6Req = new Request("http://localhost/api/endpoints", {
       headers: { "x-forwarded-for": "2001:0DB8:0000:0000:0000:0000:0000:0042" },
@@ -982,6 +988,23 @@ describe("security hardening", () => {
       resolveClientIp(ipv6Req, "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1")
     ).toBe("2001:db8::42");
     expect(normalizeIp("0:0:0:0:0:ffff:127.0.0.1")).toBe("127.0.0.1");
+  });
+
+  it("exposes lightweight /request-ids for reconnect reconciliation without tracking expiry for idle captures", async () => {
+    const { endpoint, accessKey } = await __test.createEndpoint({ secure: true });
+    await appRequest(`/${endpoint.id}`, { method: "POST", body: "a" });
+    await appRequest(`/${endpoint.id}`, { method: "POST", body: "b" });
+    // Captures with no active stream or clear watermark must not populate generationExpiry
+    expect(__test.getGenerationExpiryCount()).toBe(0);
+
+    const res = await appRequest(`/api/endpoints/${endpoint.id}/request-ids`, {
+      headers: { "x-access-key": accessKey ?? "" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const payload = await res.json();
+    expect(payload.generation).toBe(endpoint.generation);
+    expect(payload.ids).toHaveLength(2);
   });
 
   it("delivers endpoint_deleted to reading SSE subscribers, counts draining streams in caps, and aborts stalled subscribers after drain timeout", async () => {

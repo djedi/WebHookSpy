@@ -451,6 +451,8 @@ noindex: true
       error: "",
       stream: null,
       hasConnectedOnce: false,
+      connectionSeq: 0,
+      activeGeneration: null,
       urlCopied: false,
       isProtected: false,
       needsAuth: false,
@@ -595,10 +597,12 @@ noindex: true
       subscribe() {
         if (this.endpointDeleted) return;
         if (this.stream) this.stream.close();
+        const connSeq = ++this.connectionSeq;
         this.stream = new EventSource(`/api/endpoints/${this.endpointId}/stream${this.authQueryString()}`);
         this.stream.addEventListener("ready", () => {
-          if (this.hasConnectedOnce && !this.endpointDeleted) {
-            this.reconcileAfterReconnect();
+          if (connSeq !== this.connectionSeq || this.endpointDeleted) return;
+          if (this.hasConnectedOnce) {
+            this.reconcileAfterReconnect(connSeq);
           }
           this.hasConnectedOnce = true;
         });
@@ -642,23 +646,42 @@ noindex: true
             const cutoff = typeof payload.clearedUpToId === "number" ? payload.clearedUpToId : 0;
             this.applyClearedWatermark(cutoff);
           } else if (payload.type === "endpoint_deleted") {
-            this.endpointDeleted = true;
-            this.clearGeneration++;
-            this.resetPendingQueue();
-            this.deletedRequestIds.clear();
-            this.requests = [];
-            this.selectedRequest = null;
-            this.error = "This endpoint has been deleted.";
-            if (this.stream) {
-              this.stream.close();
-              this.stream = null;
-            }
+            this.markEndpointDeleted();
           }
         };
-        this.stream.onerror = () => {
-          if (this.endpointDeleted) return;
-          setTimeout(() => this.subscribe(), 1500);
+        this.stream.onerror = async () => {
+          if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
+          // Check if the endpoint was deleted while disconnected before scheduling another retry
+          try {
+            const statusRes = await fetch(`/api/endpoints/${this.endpointId}/protected`);
+            if (connSeq !== this.connectionSeq || this.endpointDeleted) return;
+            if (statusRes.status === 404) {
+              this.markEndpointDeleted();
+              return;
+            }
+          } catch {
+            // Transient network error — retry below
+          }
+          setTimeout(() => {
+            if (connSeq === this.connectionSeq && !this.endpointDeleted) {
+              this.subscribe();
+            }
+          }, 1500);
         };
+      },
+      markEndpointDeleted() {
+        this.endpointDeleted = true;
+        this.connectionSeq++;
+        this.clearGeneration++;
+        this.resetPendingQueue();
+        this.deletedRequestIds.clear();
+        this.requests = [];
+        this.selectedRequest = null;
+        this.error = "This endpoint has been deleted.";
+        if (this.stream) {
+          this.stream.close();
+          this.stream = null;
+        }
       },
       applyClearedWatermark(cutoffId) {
         if (cutoffId > this.clearedUpToId) {
@@ -676,33 +699,61 @@ noindex: true
           this.selectedRequest = this.requests[0] || null;
         }
       },
-      async reconcileAfterReconnect() {
+      async reconcileAfterReconnect(connSeq) {
         try {
-          const response = await fetch(`/api/endpoints/${this.endpointId}`, {
+          const response = await fetch(`/api/endpoints/${this.endpointId}/request-ids`, {
             headers: this.authHeaders(),
           });
+          if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
           if (response.status === 404) {
-            this.endpointDeleted = true;
-            this.resetPendingQueue();
-            this.requests = [];
-            this.selectedRequest = null;
-            this.error = "This endpoint has been deleted.";
-            if (this.stream) {
-              this.stream.close();
-              this.stream = null;
-            }
+            this.markEndpointDeleted();
             return;
           }
           if (!response.ok) return;
           const payload = await response.json();
-          const snapshot = (payload.requests || []).filter(
-            (r) => r.id > this.clearedUpToId && !this.deletedRequestIds.has(r.id)
-          );
-          const selectedId = this.selectedRequest?.id;
-          this.requests = snapshot.sort((a, b) => b.id - a.id).slice(0, 100);
-          this.selectedRequest = selectedId
-            ? this.requests.find((r) => r.id === selectedId) || this.requests[0] || null
-            : this.requests[0] || null;
+          if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
+
+          if (this.activeGeneration && payload.generation && payload.generation !== this.activeGeneration) {
+            this.markEndpointDeleted();
+            return;
+          }
+          if (payload.generation) {
+            this.activeGeneration = payload.generation;
+          }
+
+          const serverIds = Array.isArray(payload.ids) ? payload.ids : [];
+          const retainedSet = new Set(serverIds);
+          const maxServerId = serverIds.length ? Math.max(...serverIds) : 0;
+
+          // Remove rows deleted/cleared while disconnected, while preserving newer live SSE captures (id > maxServerId)
+          this.requests = this.requests.filter((r) => {
+            if (r.id <= this.clearedUpToId || this.deletedRequestIds.has(r.id)) return false;
+            if (maxServerId > 0 && r.id > maxServerId) return true;
+            return retainedSet.has(r.id);
+          });
+          if (this.selectedRequest && !this.requests.some((r) => r.id === this.selectedRequest.id)) {
+            this.selectedRequest = this.requests[0] || null;
+          }
+
+          // Queue any retained IDs missing locally for bounded ?ids= batch catch-up
+          let queuedAny = false;
+          for (const id of serverIds) {
+            if (
+              id > this.clearedUpToId &&
+              !this.deletedRequestIds.has(id) &&
+              !this.requests.some((r) => r.id === id) &&
+              !this.pendingRequestIds.includes(id)
+            ) {
+              this.pendingRequestIds.push(id);
+              queuedAny = true;
+            }
+          }
+          if (queuedAny) {
+            if (this.pendingCoalesceDeadline === 0) {
+              this.pendingCoalesceDeadline = Date.now() + 2500;
+            }
+            this.ensurePendingTimer();
+          }
         } catch {
           // Ignore transient reconnect reconciliation errors
         }
@@ -981,12 +1032,11 @@ noindex: true
             const payload = await response.json().catch(() => ({}));
             throw new Error(payload.error || "Unable to clear requests.");
           }
-          const payload = await response.json().catch(() => ({}));
-          if (typeof payload.clearedUpToId === "number") {
+          const payload = await response.json().catch(() => null);
+          if (payload && typeof payload.clearedUpToId === "number") {
             this.applyClearedWatermark(payload.clearedUpToId);
           } else {
-            const maxLocalId = this.requests.reduce((max, r) => (r.id > max ? r.id : max), 0);
-            this.applyClearedWatermark(maxLocalId);
+            await this.reconcileAfterReconnect(this.connectionSeq);
           }
         } catch (error) {
           this.error = error.message || "Unable to clear requests.";
