@@ -185,6 +185,7 @@ const limiterLastSweep = new WeakMap<
 // SSE subscribers
 const subscribers = new Map<string, Set<Subscriber>>();
 const drainingSubscribers = new Set<Subscriber>();
+const deletedGenerations = new Map<string, number>();
 let lastCleanup = 0;
 
 const encoder = new TextEncoder();
@@ -481,6 +482,9 @@ const cleanupTimer = setInterval(() => {
   for (const [ip, record] of authLimiter) {
     if (now > record.resetTime) authLimiter.delete(ip);
   }
+  for (const [genKey, expiresAt] of deletedGenerations) {
+    if (now > expiresAt) deletedGenerations.delete(genKey);
+  }
 }, 60_000);
 cleanupTimer.unref();
 
@@ -750,7 +754,6 @@ function handleSse(
   let draining = false;
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
   const streamReserve = Math.min(SSE_TERMINAL_RESERVE_BYTES, Math.floor(maxBufferBytes / 4));
-  const totalReserve = Math.min(SSE_TERMINAL_RESERVE_BYTES, Math.floor(maxTotalBufferBytes / 4));
 
   const cleanup = () => {
     if (heartbeat) {
@@ -826,9 +829,13 @@ function handleSse(
           if (closed || draining) return;
           const bytes = encoder.encode(chunk);
           const effectiveStreamLimit = isTerminal ? maxBufferBytes : maxBufferBytes - streamReserve;
+          const dynamicTotalReserve = Math.min(
+            getTotalSubscribers() * streamReserve,
+            Math.floor(maxTotalBufferBytes / 2)
+          );
           const effectiveTotalLimit = isTerminal
             ? maxTotalBufferBytes
-            : maxTotalBufferBytes - totalReserve;
+            : maxTotalBufferBytes - dynamicTotalReserve;
           if (
             getQueuedBytes() + bytes.byteLength > effectiveStreamLimit ||
             getTotalSseBufferedBytes() + bytes.byteLength > effectiveTotalLimit
@@ -890,6 +897,7 @@ export const __test = {
     authLimiter.clear();
     subscribers.clear();
     drainingSubscribers.clear();
+    deletedGenerations.clear();
     lastCleanup = 0;
     return storage.clearAll();
   },
@@ -1071,40 +1079,6 @@ export function createApp() {
         if (authError) return authError;
 
         set.headers["Cache-Control"] = "no-store";
-
-        // Bounded batch lookup by comma-separated request IDs (used by compact SSE catch-up)
-        if (query.ids) {
-          const parsedIds = Array.from(
-            new Set(
-              query.ids
-                .split(",")
-                .map((s) => s.trim())
-                .filter((s) => /^[0-9]+$/.test(s))
-                .map((s) => Number(s))
-            )
-          ).slice(0, MAX_BATCH_REQUEST_IDS);
-
-          const batch: SerializableRequest[] = [];
-          let totalBytes = 2; // "[]"
-          let truncatedBatch = false;
-          for (const reqId of parsedIds) {
-            const row = await storage.getRequest(endpoint.id, reqId);
-            if (!row) continue;
-            const mapped = mapRequest(row);
-            const itemBytes = encoder.encode(JSON.stringify(mapped)).byteLength + 1;
-            if (batch.length > 0 && totalBytes + itemBytes > MAX_BATCH_RESPONSE_BYTES) {
-              truncatedBatch = true;
-              break;
-            }
-            batch.push(mapped);
-            totalBytes += itemBytes;
-          }
-          if (truncatedBatch) {
-            set.headers["X-Batch-Truncated"] = "true";
-          }
-          return batch;
-        }
-
         const rows = await storage.getRequests(params.id, 100);
         return {
           id: endpoint.id,
@@ -1414,6 +1388,18 @@ export function createApp() {
         );
         if (authError) return authError;
 
+        // Re-verify generation after async password verification so we never register under a deleted generation
+        const generation = endpoint.generation ?? endpoint.created_at;
+        const currentEndpoint = await storage.getEndpoint(params.id);
+        if (
+          !currentEndpoint ||
+          (currentEndpoint.generation ?? currentEndpoint.created_at) !== generation ||
+          deletedGenerations.has(subscriberKey(params.id, generation))
+        ) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
+
         const endpointSubCount = getEndpointSubscriberCount(params.id);
         if (
           endpointSubCount >= MAX_SUBSCRIBERS_PER_ENDPOINT ||
@@ -1423,7 +1409,7 @@ export function createApp() {
           return { error: "Too many active stream connections." };
         }
 
-        return handleSse(params.id, endpoint.generation ?? endpoint.created_at);
+        return handleSse(params.id, generation);
       },
       {
         params: t.Object({
@@ -1578,6 +1564,7 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
+        deletedGenerations.set(subscriberKey(endpoint.id, generation), Date.now() + 60_000);
         await storage.deleteEndpoint(endpoint.id);
         broadcast(endpoint.id, generation, { type: "endpoint_deleted" }, true);
         closeSubscribers(endpoint.id, generation);

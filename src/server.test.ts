@@ -991,6 +991,33 @@ describe("security hardening", () => {
     expect(combined).toContain('"type":"endpoint_deleted"');
   });
 
+  it("reserves per-subscriber global SSE headroom so multi-subscriber deletion succeeds on a saturated global queue", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const gen = endpoint.generation ?? endpoint.created_at;
+    // 5 subscribers * 128B reserve = 640B reserved out of 2048B global cap (normal global limit = 1408B)
+    const streams = Array.from({ length: 5 }, () => __test.handleSse(endpoint.id, gen, 1024, 2048, 200));
+    // Fill each subscriber with ~220B (5 * 244B total = ~1220B, near the 1408B normal global limit)
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "q".repeat(180) });
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(5);
+
+    // Broadcast terminal endpoint_deleted to all 5 subscribers
+    __test.broadcast(endpoint.id, gen, { type: "endpoint_deleted" }, true);
+    __test.closeSubscribers(endpoint.id, gen);
+
+    const decoder = new TextDecoder();
+    for (const stream of streams) {
+      const reader = stream.body!.getReader();
+      let combined = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        combined += decoder.decode(value);
+      }
+      expect(combined).toContain('"type":"endpoint_deleted"');
+    }
+    expect(__test.getTotalSubscribers()).toBe(0);
+  });
+
   it("isolates SSE broadcasts by endpoint generation across delete and recreate", async () => {
     const { endpoint: oldEndpoint } = await __test.createEndpoint({ secure: true });
     const oldGen = oldEndpoint.generation ?? oldEndpoint.created_at;
@@ -1040,9 +1067,9 @@ describe("security hardening", () => {
   it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {
     const { endpoint } = await __test.createEndpoint();
     const gen = endpoint.generation ?? endpoint.created_at;
-    // Stream 1 buffers ~140 bytes of a 200-byte global budget (normal limit = 150)
+    // Stream 1 buffers ~95 bytes of a 200-byte global budget (100B reserved -> 100B normal limit)
     const stream1 = __test.handleSse(endpoint.id, gen, 1024, 200);
-    __test.broadcast(endpoint.id, gen, { type: "request", payload: "a".repeat(80) });
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "a".repeat(35) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
 
     // Stream 2's initial ready event pushes total buffered bytes over effective global limit -> aborts immediately

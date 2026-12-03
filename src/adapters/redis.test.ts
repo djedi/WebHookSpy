@@ -183,4 +183,35 @@ describe("RedisAdapter", async () => {
     expect(reqA.id).not.toBe(reqB.id);
     expect(await adapter.getRequests("redisep08")).toHaveLength(2);
   });
+
+  it("keeps request IDs strictly monotonic across deleteRequests clears", async () => {
+    const ep = await adapter.createEndpoint("redisep09", null);
+    const first = await adapter.saveRequest({
+      endpoint_id: "redisep09",
+      method: "POST",
+      headers: "{}",
+      body: "before-clear",
+      truncated: false,
+      query: null,
+      created_at: new Date().toISOString(),
+      path: "/redisep09",
+      ip: null,
+      expected_generation: ep.generation,
+    });
+    expect(await adapter.deleteRequests("redisep09")).toBe(1);
+
+    const second = await adapter.saveRequest({
+      endpoint_id: "redisep09",
+      method: "POST",
+      headers: "{}",
+      body: "after-clear",
+      truncated: false,
+      query: null,
+      created_at: new Date().toISOString(),
+      path: "/redisep09",
+      ip: null,
+      expected_generation: ep.generation,
+    });
+    expect(second.id).toBeGreaterThan(first.id);
+  });
 });

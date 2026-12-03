@@ -459,7 +459,8 @@ noindex: true
       pendingRequestIds: [],
       fetchingPending: false,
       pendingRetryTimer: null,
-      pendingBackoffUntil: 0,
+      pendingCoalesceDeadline: 0,
+      pendingRetryAfterUntil: 0,
       pendingRetries: new Map(),
       deletedRequestIds: new Set(),
       clearGeneration: 0,
@@ -607,8 +608,11 @@ noindex: true
               !this.pendingRequestIds.includes(reqId)
             ) {
               this.pendingRequestIds.push(reqId);
-              // Debounce compact catch-up so spaced bursts coalesce within the auth rate-limit budget
-              this.schedulePendingDrain(2500);
+              // Set coalesce deadline once on the first arrival so continuous events never starve catch-up
+              if (this.pendingCoalesceDeadline === 0) {
+                this.pendingCoalesceDeadline = Date.now() + 2500;
+              }
+              this.ensurePendingTimer();
             }
           } else if (payload.type === "request_deleted") {
             if (payload.requestId == null) return;
@@ -646,23 +650,32 @@ noindex: true
       resetPendingQueue() {
         this.pendingRequestIds = [];
         this.pendingRetries.clear();
-        this.pendingBackoffUntil = 0;
+        this.pendingCoalesceDeadline = 0;
+        this.pendingRetryAfterUntil = 0;
         if (this.pendingRetryTimer) {
           clearTimeout(this.pendingRetryTimer);
           this.pendingRetryTimer = null;
         }
       },
-      schedulePendingDrain(delayMs) {
-        const deadline = Date.now() + Math.max(0, delayMs);
-        if (deadline > this.pendingBackoffUntil) {
-          this.pendingBackoffUntil = deadline;
-        }
-        if (this.pendingRetryTimer) return;
-        const waitMs = Math.max(0, this.pendingBackoffUntil - Date.now());
+      ensurePendingTimer() {
+        if (this.pendingRetryTimer || this.endpointDeleted || !this.pendingRequestIds.length) return;
+        const target = Math.max(this.pendingCoalesceDeadline, this.pendingRetryAfterUntil);
+        const waitMs = Math.max(0, target - Date.now());
         this.pendingRetryTimer = setTimeout(() => {
           this.pendingRetryTimer = null;
           this.drainPendingRequests();
         }, waitMs);
+      },
+      schedulePendingRetryAfter(delayMs) {
+        const deadline = Date.now() + Math.max(0, delayMs);
+        if (deadline > this.pendingRetryAfterUntil) {
+          this.pendingRetryAfterUntil = deadline;
+        }
+        if (this.pendingRetryTimer) {
+          clearTimeout(this.pendingRetryTimer);
+          this.pendingRetryTimer = null;
+        }
+        this.ensurePendingTimer();
       },
       mergeCapturedRequests(incomingList) {
         const byId = new Map();
@@ -689,15 +702,17 @@ noindex: true
       },
       async drainPendingRequests() {
         if (this.fetchingPending || this.endpointDeleted || !this.pendingRequestIds.length) return;
-        if (Date.now() < this.pendingBackoffUntil) {
-          this.schedulePendingDrain(this.pendingBackoffUntil - Date.now());
+        const nextAllowed = Math.max(this.pendingCoalesceDeadline, this.pendingRetryAfterUntil);
+        if (Date.now() < nextAllowed) {
+          this.ensurePendingTimer();
           return;
         }
+        this.pendingCoalesceDeadline = 0;
         this.fetchingPending = true;
         try {
           while (this.pendingRequestIds.length && !this.endpointDeleted) {
-            if (Date.now() < this.pendingBackoffUntil) {
-              this.schedulePendingDrain(this.pendingBackoffUntil - Date.now());
+            if (Date.now() < this.pendingRetryAfterUntil) {
+              this.ensurePendingTimer();
               break;
             }
             // Drop any IDs already present or deleted before fetching
@@ -734,7 +749,7 @@ noindex: true
                   this.pendingRequestIds.unshift(...retryableIds);
                 }
                 // Always honor Retry-After backoff even if this batch exhausted its retries
-                this.schedulePendingDrain(retryAfterSec * 1000);
+                this.schedulePendingRetryAfter(retryAfterSec * 1000);
                 break;
               }
               if (!res.ok) {
@@ -756,7 +771,7 @@ noindex: true
               if (retryableIds.length && !this.endpointDeleted && gen === this.clearGeneration) {
                 this.pendingRequestIds.unshift(...retryableIds);
               }
-              this.schedulePendingDrain(2000);
+              this.schedulePendingRetryAfter(2000);
               break;
             }
 
@@ -781,15 +796,15 @@ noindex: true
             this.mergeCapturedRequests(returnedItems);
             if (this.pendingRequestIds.length) {
               // Pace follow-up batches to stay within the auth rate-limit budget
-              this.schedulePendingDrain(2500);
+              this.pendingCoalesceDeadline = Date.now() + 2500;
+              this.ensurePendingTimer();
               break;
             }
           }
         } finally {
           this.fetchingPending = false;
           if (this.pendingRequestIds.length && !this.endpointDeleted && !this.pendingRetryTimer) {
-            const waitMs = Math.max(0, this.pendingBackoffUntil - Date.now());
-            this.schedulePendingDrain(waitMs);
+            this.ensurePendingTimer();
           }
         }
       },

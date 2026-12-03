@@ -186,7 +186,8 @@ export class RedisAdapter implements StorageAdapter {
 
   async deleteRequests(endpointId: string): Promise<number> {
     const count = await this.redis.zcard(requestsKey(endpointId));
-    if (count > 0) await this.redis.del(requestsKey(endpointId), seqKey(endpointId));
+    // Keep seqKey intact so request IDs remain strictly monotonic for the endpoint's lifetime
+    if (count > 0) await this.redis.del(requestsKey(endpointId));
     return count;
   }
 
