@@ -207,6 +207,8 @@ services:
   webhookspy:
     image: xhenxhe/webhookspy:latest
     container_name: webhookspy
+    environment:
+      - TRUSTED_PROXIES=172.28.0.2
     volumes:
       - webhookspy-data:/app/data
     restart: unless-stopped
@@ -225,10 +227,14 @@ services:
       - caddy-config:/config
     restart: unless-stopped
     networks:
-      - caddy
+      caddy:
+        ipv4_address: 172.28.0.2
 
 networks:
   caddy:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   webhookspy-data:

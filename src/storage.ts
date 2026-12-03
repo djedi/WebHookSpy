@@ -9,6 +9,7 @@ export type EndpointRow = {
   created_at: string;
   expires_at: string;
   password_hash: string | null;
+  generation?: string;
 };
 
 export type RequestRecord = {
@@ -24,6 +25,13 @@ export type RequestRecord = {
   ip: string | null;
 };
 
+export class EndpointMissingError extends Error {
+  constructor(endpointId: string) {
+    super(`Endpoint not found or replaced: ${endpointId}`);
+    this.name = "EndpointMissingError";
+  }
+}
+
 export type NewRequestData = {
   endpoint_id: string;
   method: string;
@@ -34,19 +42,25 @@ export type NewRequestData = {
   created_at: string;
   path: string;
   ip: string | null;
+  expected_generation?: string;
 };
 
 export interface StorageAdapter {
   getEndpoint(id: string): Promise<EndpointRow | undefined>;
   createEndpoint(id: string, passwordHash: string | null): Promise<EndpointRow>;
   refreshExpiration(id: string): Promise<void>;
-  deleteEndpoint(id: string): Promise<void>;
+  deleteEndpoint(id: string, expectedGeneration?: string): Promise<void>;
   cleanupExpired(): Promise<void>;
   saveRequest(data: NewRequestData): Promise<RequestRecord>;
-  getRequests(endpointId: string, limit?: number): Promise<RequestRecord[]>;
-  getRequest(endpointId: string, requestId: number): Promise<RequestRecord | undefined>;
-  deleteRequest(endpointId: string, requestId: number): Promise<boolean>;
-  deleteRequests(endpointId: string): Promise<number>;
+  getRequests(endpointId: string, limit?: number, expectedGeneration?: string): Promise<RequestRecord[]>;
+  getRequestIds(endpointId: string, limit?: number, expectedGeneration?: string): Promise<number[]>;
+  getRequest(endpointId: string, requestId: number, expectedGeneration?: string): Promise<RequestRecord | undefined>;
+  deleteRequest(endpointId: string, requestId: number, expectedGeneration?: string): Promise<boolean>;
+  deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number>;
+  clearRequests(
+    endpointId: string,
+    expectedGeneration?: string
+  ): Promise<{ deleted: number; clearedUpToId: number }>;
   pruneRequests(endpointId: string): Promise<void>;
   clearAll(): Promise<void>;
 }

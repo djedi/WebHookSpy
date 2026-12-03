@@ -1,5 +1,10 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import { Database } from "bun:sqlite";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import { SqliteAdapter } from "./sqlite";
+import { EndpointMissingError } from "../storage";
 
 const makeAdapter = () => new SqliteAdapter(":memory:");
 
@@ -70,6 +75,159 @@ describe("SqliteAdapter", () => {
       await adapter.createEndpoint("ep05", null);
       await adapter.deleteEndpoint("ep05");
       expect(await adapter.getEndpoint("ep05")).toBeUndefined();
+    });
+
+    it("deletes associated requests so they do not resurface if endpoint is recreated", async () => {
+      await adapter.createEndpoint("ep05b", null);
+      await adapter.saveRequest(makeRequestData("ep05b"));
+      expect((await adapter.getRequests("ep05b")).length).toBe(1);
+
+      await adapter.deleteEndpoint("ep05b");
+      expect((await adapter.getRequests("ep05b")).length).toBe(0);
+
+      await adapter.createEndpoint("ep05b", null);
+      expect((await adapter.getRequests("ep05b")).length).toBe(0);
+    });
+
+    it("purges legacy orphaned requests on startup migration", async () => {
+      const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "webhookspy-legacy-"));
+      const legacyDbPath = path.join(legacyDir, "legacy.sqlite");
+      try {
+        // Simulate a database created before PRAGMA foreign_keys = ON
+        const rawDb = new Database(legacyDbPath, { create: true });
+        rawDb.run("PRAGMA foreign_keys = OFF;");
+        rawDb.run(
+          `CREATE TABLE endpoints (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            password_hash TEXT
+          );`
+        );
+        rawDb.run(
+          `CREATE TABLE requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            endpoint_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            headers TEXT NOT NULL,
+            body TEXT,
+            truncated INTEGER DEFAULT 0,
+            query TEXT,
+            created_at TEXT NOT NULL,
+            path TEXT NOT NULL,
+            ip TEXT
+          );`
+        );
+        const now = new Date().toISOString();
+        rawDb.run(
+          "INSERT INTO endpoints (id, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?)",
+          ["legacy01", now, now, "hashed-secret"]
+        );
+        rawDb.run(
+          "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ["legacy01", "POST", "{}", "secret-payload", 0, null, now, "/legacy01", "127.0.0.1"]
+        );
+        rawDb.run("DELETE FROM endpoints WHERE id = ?", ["legacy01"]);
+        rawDb.close();
+
+        // Reopen with upgraded SqliteAdapter
+        const migrated = new SqliteAdapter(legacyDbPath);
+        expect((await migrated.getRequests("legacy01")).length).toBe(0);
+
+        // Recreating the same ID as public must not expose old requests
+        await migrated.createEndpoint("legacy01", null);
+        expect((await migrated.getRequests("legacy01")).length).toBe(0);
+
+        // Also simulate a legacy DB where a public replacement endpoint ALREADY existed before upgrade
+        const rawDb2 = new Database(legacyDbPath, { create: true });
+        rawDb2.run("PRAGMA foreign_keys = OFF;");
+        const oldTime = "2026-01-01T00:00:00.000Z";
+        const newTime = "2026-01-02T00:00:00.000Z";
+        const futureTime = "2030-01-01T00:00:00.000Z";
+        rawDb2.run(
+          "INSERT INTO endpoints (id, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?)",
+          ["legacy02", newTime, futureTime, null]
+        );
+        rawDb2.run(
+          "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ["legacy02", "POST", "{}", "old-protected-leak", 0, null, oldTime, "/legacy02", "127.0.0.1"]
+        );
+        rawDb2.run(
+          "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ["legacy02", "POST", "{}", "ambiguous-legacy-capture", 0, null, newTime, "/legacy02", "127.0.0.1"]
+        );
+        rawDb2.close();
+
+        // Upgrade quarantines ambiguous legacy captures on legacy public endpoints into quarantined_requests
+        const migrated2 = new SqliteAdapter(legacyDbPath);
+        expect(await migrated2.getRequests("legacy02")).toHaveLength(0);
+        const verifyDb = new Database(legacyDbPath, { readonly: true });
+        const quarantinedCount = (
+          verifyDb
+            .prepare<{ cnt: number }, string>(
+              "SELECT COUNT(*) AS cnt FROM quarantined_requests WHERE endpoint_id = ?"
+            )
+            .get("legacy02")?.cnt ?? 0
+        );
+        verifyDb.close();
+        expect(quarantinedCount).toBe(2);
+        const upgradedEp = await migrated2.getEndpoint("legacy02");
+        expect(upgradedEp?.generation).toBeTruthy();
+
+        // Subsequent generation-checked captures survive restarts even if created_at precedes endpoint timestamp (clock skew)
+        await migrated2.saveRequest({
+          ...makeRequestData("legacy02"),
+          created_at: oldTime,
+          body: "verified-after-upgrade",
+          expected_generation: upgradedEp!.generation,
+        });
+        const reopened = new SqliteAdapter(legacyDbPath);
+        const survived = await reopened.getRequests("legacy02");
+        expect(survived).toHaveLength(1);
+        expect(survived[0].body).toBe("verified-after-upgrade");
+      } finally {
+        fs.rmSync(legacyDir, { recursive: true, force: true });
+      }
+    });
+
+    it("rejects stale saveRequest when endpoint is deleted and recreated in the same millisecond", async () => {
+      const frozen = new Date("2026-01-01T00:00:00.000Z");
+      setSystemTime(frozen);
+      try {
+        const first = await adapter.createEndpoint("ep05c", null);
+        await adapter.deleteEndpoint("ep05c");
+        const replacement = await adapter.createEndpoint("ep05c", null);
+        expect(replacement.created_at).toBe(first.created_at);
+        expect(replacement.generation).not.toBe(first.generation);
+
+        await expect(
+          adapter.saveRequest({
+            ...makeRequestData("ep05c"),
+            expected_generation: first.generation,
+          })
+        ).rejects.toBeInstanceOf(EndpointMissingError);
+
+        expect((await adapter.getRequests("ep05c")).length).toBe(0);
+
+        // Stale-generation delete/clear must reject and preserve the replacement endpoint & its requests
+        const newReq = await adapter.saveRequest({
+          ...makeRequestData("ep05c"),
+          expected_generation: replacement.generation,
+        });
+        await expect(adapter.deleteRequest("ep05c", newReq.id, first.generation)).rejects.toBeInstanceOf(
+          EndpointMissingError
+        );
+        await expect(adapter.deleteRequests("ep05c", first.generation)).rejects.toBeInstanceOf(
+          EndpointMissingError
+        );
+        await expect(adapter.deleteEndpoint("ep05c", first.generation)).rejects.toBeInstanceOf(
+          EndpointMissingError
+        );
+        expect((await adapter.getEndpoint("ep05c"))?.generation).toBe(replacement.generation);
+        expect((await adapter.getRequests("ep05c")).length).toBe(1);
+      } finally {
+        setSystemTime();
+      }
     });
   });
 
