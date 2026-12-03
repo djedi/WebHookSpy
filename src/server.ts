@@ -1,8 +1,9 @@
 import { Elysia, t } from "elysia";
 import { swagger } from "@elysiajs/swagger";
+import fs from "fs/promises";
 import { fileURLToPath } from "url";
 import path from "path";
-import { createStorageAdapter } from "./storage";
+import { createStorageAdapter, EndpointMissingError } from "./storage";
 import type { EndpointRow, RequestRecord } from "./storage";
 
 // Path setup
@@ -31,6 +32,7 @@ type SerializableRequest = {
 type Subscriber = {
   send: (payload: string) => void;
   close: () => void;
+  getQueuedBytes: () => number;
 };
 
 // Constants
@@ -41,10 +43,56 @@ const MAX_BODY_BYTES = 512 * 1024;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_ENDPOINT_CREATES = 10;
 const RATE_LIMIT_MAX_REQUESTS = 100;
+const RATE_LIMIT_MAX_AUTH_ATTEMPTS = 30;
+export const MAX_RATE_LIMIT_ENTRIES = 10_000;
+
+// SSE limits
+const MAX_SUBSCRIBERS_PER_ENDPOINT = 50;
+const MAX_TOTAL_SUBSCRIBERS = 1_000;
+const MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_SSE_BUFFER_BYTES = 32 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES = 1024 * 1024;
+
+// Password hashing / verification concurrency limits (Argon2id uses ~64MiB per job)
+const MAX_CONCURRENT_PASSWORD_OPS = 4;
+const MAX_QUEUED_PASSWORD_OPS = 16;
+let activePasswordOps = 0;
+const passwordOpQueue: Array<() => void> = [];
+
+class PasswordQueueFullError extends Error {
+  constructor() {
+    super("Server busy. Please try again shortly.");
+    this.name = "PasswordQueueFullError";
+  }
+}
+
+async function runPasswordOp<T>(fn: () => Promise<T>): Promise<T> {
+  if (activePasswordOps >= MAX_CONCURRENT_PASSWORD_OPS) {
+    if (passwordOpQueue.length >= MAX_QUEUED_PASSWORD_OPS) {
+      throw new PasswordQueueFullError();
+    }
+    await new Promise<void>((resolve) => {
+      passwordOpQueue.push(resolve);
+    });
+  }
+  activePasswordOps++;
+  try {
+    return await fn();
+  } finally {
+    activePasswordOps--;
+    const next = passwordOpQueue.shift();
+    if (next) next();
+  }
+}
 
 // Rate limiting stores
 const endpointCreateLimiter = new Map<string, { count: number; resetTime: number }>();
 const requestLimiter = new Map<string, { count: number; resetTime: number }>();
+const authLimiter = new Map<string, { count: number; resetTime: number }>();
+const limiterLastSweep = new WeakMap<
+  Map<string, { count: number; resetTime: number }>,
+  number
+>();
 
 // SSE subscribers
 const subscribers = new Map<string, Set<Subscriber>>();
@@ -66,6 +114,15 @@ const securityHeaders = {
 // Access key constants
 export const ACCESS_KEY_PREFIX = "whspy_";
 
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // Utility functions
 export function checkRateLimit(
   limiter: Map<string, { count: number; resetTime: number }>,
@@ -76,6 +133,18 @@ export function checkRateLimit(
   const record = limiter.get(ip);
 
   if (!record || now > record.resetTime) {
+    if (!record && limiter.size >= MAX_RATE_LIMIT_ENTRIES) {
+      const lastSweep = limiterLastSweep.get(limiter) ?? 0;
+      if (now - lastSweep >= 1_000) {
+        limiterLastSweep.set(limiter, now);
+        for (const [key, entry] of limiter) {
+          if (now > entry.resetTime) limiter.delete(key);
+        }
+      }
+      if (limiter.size >= MAX_RATE_LIMIT_ENTRIES) {
+        return { allowed: false, remaining: 0, resetIn: RATE_LIMIT_WINDOW_MS };
+      }
+    }
     limiter.set(ip, { count: 1, resetTime: now + RATE_LIMIT_WINDOW_MS });
     return { allowed: true, remaining: maxRequests - 1, resetIn: RATE_LIMIT_WINDOW_MS };
   }
@@ -124,15 +193,54 @@ export function generateAccessKey(): string {
 }
 
 async function hashAccessKey(key: string): Promise<string> {
-  return await Bun.password.hash(key);
+  return await runPasswordOp(() => Bun.password.hash(key));
 }
 
 async function verifyAccessKey(key: string, hash: string): Promise<boolean> {
-  return await Bun.password.verify(key, hash);
+  return await runPasswordOp(() => Bun.password.verify(key, hash));
 }
 
 function isEndpointProtected(endpoint: EndpointRow): boolean {
   return endpoint.password_hash !== null;
+}
+
+async function verifyEndpointAccess(
+  endpoint: EndpointRow,
+  queryKey: string | undefined,
+  headerKey: string | undefined,
+  clientIp: string,
+  set: { status?: number | string; headers: Record<string, string | number> }
+): Promise<{ error: string; protected?: boolean } | null> {
+  if (!isEndpointProtected(endpoint)) return null;
+
+  const accessKey = queryKey || headerKey;
+  if (!accessKey) {
+    set.status = 401;
+    return { error: "Access key required", protected: true };
+  }
+
+  const rateCheck = checkRateLimit(authLimiter, clientIp, RATE_LIMIT_MAX_AUTH_ATTEMPTS);
+  if (!rateCheck.allowed) {
+    set.status = 429;
+    set.headers["Retry-After"] = String(Math.ceil(rateCheck.resetIn / 1000));
+    return { error: "Too many requests. Please slow down." };
+  }
+
+  try {
+    if (!(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
+      set.status = 401;
+      return { error: "Access key required", protected: true };
+    }
+  } catch (error) {
+    if (error instanceof PasswordQueueFullError) {
+      set.status = 503;
+      set.headers["Retry-After"] = "1";
+      return { error: error.message };
+    }
+    throw error;
+  }
+
+  return null;
 }
 
 function generateEndpointId(): string {
@@ -186,6 +294,24 @@ function maybeCleanupExpired(): void {
   });
 }
 
+function getTotalSubscribers(): number {
+  let total = 0;
+  for (const set of subscribers.values()) {
+    total += set.size;
+  }
+  return total;
+}
+
+function getTotalSseBufferedBytes(): number {
+  let total = 0;
+  for (const set of subscribers.values()) {
+    for (const sub of set) {
+      total += sub.getQueuedBytes();
+    }
+  }
+  return total;
+}
+
 function addSubscriber(endpointId: string, subscriber: Subscriber): void {
   const set = subscribers.get(endpointId) ?? new Set<Subscriber>();
   set.add(subscriber);
@@ -227,7 +353,7 @@ function closeSubscribers(endpointId: string): void {
 }
 
 // Clean up old rate limit entries periodically
-setInterval(() => {
+const cleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [ip, record] of endpointCreateLimiter) {
     if (now > record.resetTime) endpointCreateLimiter.delete(ip);
@@ -235,36 +361,112 @@ setInterval(() => {
   for (const [ip, record] of requestLimiter) {
     if (now > record.resetTime) requestLimiter.delete(ip);
   }
+  for (const [ip, record] of authLimiter) {
+    if (now > record.resetTime) authLimiter.delete(ip);
+  }
 }, 60_000);
+cleanupTimer.unref();
 
 // Static file serving helpers
-async function serveStaticFile(relativePath: string): Promise<Response | null> {
-  const filePath = path.join(siteDir, relativePath);
-  if (!filePath.startsWith(siteDir)) return null;
+async function resolveSafeSiteFile(...segments: string[]): Promise<string | null> {
+  const decodedSegments: string[] = [];
+  for (const segment of segments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded.includes("\0")) return null;
+    decodedSegments.push(decoded.replace(/^\/+/, ""));
+  }
+
+  const resolvedSiteDir = path.resolve(siteDir);
+  const candidate = path.resolve(resolvedSiteDir, ...decodedSegments);
+  if (!candidate.startsWith(resolvedSiteDir + path.sep)) return null;
+
   try {
-    const file = Bun.file(filePath);
-    if (!(await file.exists())) return null;
-    return new Response(file);
+    const [realSiteDir, realCandidate] = await Promise.all([
+      fs.realpath(resolvedSiteDir),
+      fs.realpath(candidate),
+    ]);
+    if (!realCandidate.startsWith(realSiteDir + path.sep)) return null;
+    const stat = await fs.stat(realCandidate);
+    if (!stat.isFile()) return null;
+    return realCandidate;
   } catch {
     return null;
   }
 }
 
+async function serveStaticFile(relativePath: string): Promise<Response | null> {
+  const safePath = await resolveSafeSiteFile(relativePath);
+  if (!safePath) return null;
+  return new Response(Bun.file(safePath));
+}
+
 async function serveStaticPage(pagePath: string): Promise<Response | null> {
-  let filePath = path.join(siteDir, pagePath);
-  let file = Bun.file(filePath);
-  if (await file.exists()) {
-    return new Response(file, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  const directPath = await resolveSafeSiteFile(pagePath);
+  if (directPath) {
+    return new Response(Bun.file(directPath), {
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
   }
 
   const cleanPath = pagePath.replace(/\/$/, "");
-  filePath = path.join(siteDir, cleanPath, "index.html");
-  file = Bun.file(filePath);
-  if (await file.exists()) {
-    return new Response(file, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  const indexPath = await resolveSafeSiteFile(cleanPath, "index.html");
+  if (indexPath) {
+    return new Response(Bun.file(indexPath), {
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
   }
 
   return null;
+}
+
+async function readBodyLimited(
+  req: Request,
+  maxBytes: number
+): Promise<{ buffer: Uint8Array; truncated: boolean }> {
+  if (!req.body) {
+    return { buffer: new Uint8Array(0), truncated: false };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      if (totalBytes + value.byteLength > maxBytes) {
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          totalBytes += remaining;
+        }
+        truncated = true;
+        await reader.cancel();
+        break;
+      }
+
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const buffer = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    buffer.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { buffer, truncated };
 }
 
 // Handler functions
@@ -281,32 +483,42 @@ async function handleWebhookCapture(
   });
 
   const headers = Object.fromEntries(req.headers);
-  const bodyBuffer = await req.arrayBuffer();
-  let truncated = false;
-  let limitedBuffer = bodyBuffer;
-  if (bodyBuffer.byteLength > MAX_BODY_BYTES) {
-    truncated = true;
-    limitedBuffer = bodyBuffer.slice(0, MAX_BODY_BYTES);
-  }
+  const { buffer: limitedBuffer, truncated } = await readBodyLimited(req, MAX_BODY_BYTES);
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const bodyText = limitedBuffer.byteLength ? decoder.decode(limitedBuffer) : null;
   const now = new Date().toISOString();
 
-  const row = await storage.saveRequest({
-    endpoint_id: endpoint.id,
-    method: req.method,
-    headers: JSON.stringify(headers),
-    body: bodyText,
-    truncated,
-    query: Object.keys(query).length ? JSON.stringify(query) : null,
-    created_at: now,
-    path: url.pathname + url.search,
-    ip: clientIp,
-  });
+  let row: RequestRecord;
+  try {
+    row = await storage.saveRequest({
+      endpoint_id: endpoint.id,
+      method: req.method,
+      headers: JSON.stringify(headers),
+      body: bodyText,
+      truncated,
+      query: Object.keys(query).length ? JSON.stringify(query) : null,
+      created_at: now,
+      path: url.pathname + url.search,
+      ip: clientIp,
+      expected_created_at: endpoint.created_at,
+    });
+  } catch (error) {
+    if (error instanceof EndpointMissingError) {
+      return new Response("Endpoint not found", { status: 404 });
+    }
+    throw error;
+  }
 
   await Promise.all([storage.refreshExpiration(endpoint.id), storage.pruneRequests(endpoint.id)]);
 
-  broadcast(endpoint.id, { type: "request", request: mapRequest(row) });
+  const mapped = mapRequest(row);
+  const fullEventPayload = { type: "request", request: mapped };
+  const serializedSize = encoder.encode(`data: ${JSON.stringify(fullEventPayload)}\n\n`).byteLength;
+  if (serializedSize > MAX_SSE_EVENT_BYTES) {
+    broadcast(endpoint.id, { type: "request_available", requestId: row.id });
+  } else {
+    broadcast(endpoint.id, fullEventPayload);
+  }
 
   // Azure Event Grid validation handshake
   if (bodyText) {
@@ -316,7 +528,8 @@ async function handleWebhookCapture(
       const first = events[0];
       if (
         first?.eventType === "Microsoft.EventGrid.SubscriptionValidationEvent" &&
-        first?.data?.validationCode
+        typeof first?.data?.validationCode === "string" &&
+        first.data.validationCode.length > 0
       ) {
         return new Response(
           JSON.stringify({ validationResponse: first.data.validationCode }),
@@ -334,7 +547,11 @@ async function handleWebhookCapture(
   // Check if request is from a browser
   const acceptHeader = headers["accept"] || "";
   if (acceptHeader.includes("text/html")) {
-    const inspectorUrl = `/inspect/${endpoint.id}`;
+    const inspectorUrl = `/inspect/${encodeURIComponent(endpoint.id)}`;
+    const safeMethod = escapeHtml(req.method);
+    const safeEndpointPrefix = escapeHtml(endpoint.id.slice(0, 8));
+    const safePathname = escapeHtml(url.pathname);
+    const safeTime = escapeHtml(new Date().toLocaleTimeString());
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -366,13 +583,13 @@ async function handleWebhookCapture(
         <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
       </svg>
     </div>
-    <span class="method">${req.method}</span>
+    <span class="method">${safeMethod}</span>
     <h1>Request Captured!</h1>
-    <p>Your ${req.method} request has been recorded and is ready for inspection.</p>
+    <p>Your ${safeMethod} request has been recorded and is ready for inspection.</p>
     <div class="details">
-      <div><span>Endpoint</span><span>${endpoint.id.slice(0, 8)}...</span></div>
-      <div><span>Path</span><span>${url.pathname}</span></div>
-      <div><span>Time</span><span>${new Date().toLocaleTimeString()}</span></div>
+      <div><span>Endpoint</span><span>${safeEndpointPrefix}...</span></div>
+      <div><span>Path</span><span>${safePathname}</span></div>
+      <div><span>Time</span><span>${safeTime}</span></div>
     </div>
     <a class="btn" href="${inspectorUrl}">View in Inspector</a>
     <p class="hint">Tip: Keep the inspector open to see requests stream in real-time</p>
@@ -401,9 +618,14 @@ async function handleEndpointMetadata(endpointId: string): Promise<Response> {
   });
 }
 
-function handleSse(endpointId: string): Response {
+function handleSse(
+  endpointId: string,
+  maxBufferBytes = MAX_SSE_BUFFER_BYTES,
+  maxTotalBufferBytes = MAX_TOTAL_SSE_BUFFER_BYTES
+): Response {
   let subscriber: Subscriber | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
   const cleanup = () => {
     if (heartbeat) {
       clearInterval(heartbeat);
@@ -414,41 +636,74 @@ function handleSse(endpointId: string): Response {
       subscriber = undefined;
     }
   };
-  const stream = new ReadableStream({
-    start(controller) {
-      const send = (chunk: string) => {
-        try {
-          controller.enqueue(encoder.encode(chunk));
-        } catch {
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const getQueuedBytes = () => {
+          if (closed) return 0;
+          const desired = controller.desiredSize ?? maxBufferBytes;
+          return Math.max(0, maxBufferBytes - desired);
+        };
+        const closeStream = () => {
+          if (closed) return;
+          closed = true;
           cleanup();
-        }
-      };
-      subscriber = {
-        send,
-        close: () => {
+          try {
+            controller.close();
+          } catch {
+            // Ignore closing errors
+          }
+        };
+        const abortStream = (reason: string) => {
+          if (closed) return;
+          closed = true;
           cleanup();
-          controller.close();
-        },
-      };
-      addSubscriber(endpointId, subscriber);
-      send(`event: ready\ndata: {}\n\n`);
-      heartbeat = setInterval(() => {
-        try {
+          try {
+            controller.error(new Error(reason));
+          } catch {
+            // Ignore abort errors
+          }
+        };
+        const send = (chunk: string) => {
+          if (closed) return;
+          const bytes = encoder.encode(chunk);
+          if (
+            getQueuedBytes() + bytes.byteLength > maxBufferBytes ||
+            getTotalSseBufferedBytes() + bytes.byteLength > maxTotalBufferBytes
+          ) {
+            abortStream("SSE buffer limit exceeded");
+            return;
+          }
+          try {
+            controller.enqueue(bytes);
+          } catch {
+            abortStream("SSE enqueue failed");
+          }
+        };
+        subscriber = {
+          send,
+          close: closeStream,
+          getQueuedBytes,
+        };
+        addSubscriber(endpointId, subscriber);
+        send(`event: ready\ndata: {}\n\n`);
+        heartbeat = setInterval(() => {
           send(":keep-alive\n\n");
-        } catch {
-          cleanup();
-        }
-      }, 15_000);
+        }, 15_000);
+      },
+      cancel() {
+        closed = true;
+        cleanup();
+      },
     },
-    cancel() {
-      cleanup();
-    },
-  });
+    new ByteLengthQueuingStrategy({ highWaterMark: maxBufferBytes })
+  );
   return new Response(stream, {
     headers: {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-store",
       Connection: "keep-alive",
+      ...securityHeaders,
     },
   });
 }
@@ -461,11 +716,18 @@ export const __test = {
   resetState: () => {
     endpointCreateLimiter.clear();
     requestLimiter.clear();
+    authLimiter.clear();
     subscribers.clear();
     lastCleanup = 0;
     return storage.clearAll();
   },
   handleEndpointMetadata,
+  handleSse,
+  broadcast,
+  deleteEndpoint: (id: string) => storage.deleteEndpoint(id),
+  getSubscriberCount: (id: string) => subscribers.get(id)?.size ?? 0,
+  runPasswordOp,
+  PasswordQueueFullError,
   handleWebhookCapture: (
     req: Request,
     endpointId: string,
@@ -537,7 +799,11 @@ export function createApp() {
       maybeCleanupExpired();
     })
     .onAfterHandle(({ response, set }) => {
-      if (set.headers["Content-Type"] === "text/event-stream") return response;
+      const isEventStream =
+        set.headers["Content-Type"] === "text/event-stream" ||
+        (response instanceof Response &&
+          response.headers.get("Content-Type")?.includes("text/event-stream"));
+      if (isEventStream) return response;
       for (const [key, value] of Object.entries(securityHeaders)) {
         set.headers[key] = value;
       }
@@ -568,7 +834,19 @@ export function createApp() {
           return { error: "Too many requests. Please slow down." };
         }
         const secure = query.secure === "true";
-        const { endpoint, accessKey } = await createEndpoint(undefined, secure);
+        let created: { endpoint: EndpointRow; accessKey?: string };
+        try {
+          created = await createEndpoint(undefined, secure);
+        } catch (error) {
+          if (error instanceof PasswordQueueFullError) {
+            set.status = 503;
+            set.headers["Retry-After"] = "1";
+            return { error: error.message };
+          }
+          throw error;
+        }
+        const { endpoint, accessKey } = created;
+        set.headers["Cache-Control"] = "no-store";
         return {
           id: endpoint.id,
           created_at: endpoint.created_at,
@@ -595,7 +873,7 @@ export function createApp() {
 
     .get(
       "/api/endpoints/:id",
-      async ({ params, query, headers, set }) => {
+      async ({ params, query, headers, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return { error: "Invalid endpoint ID" };
@@ -606,14 +884,16 @@ export function createApp() {
           return { error: "Endpoint not found" };
         }
 
-        if (isEndpointProtected(endpoint)) {
-          const accessKey = query.key || headers["x-access-key"];
-          if (!accessKey || !(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
-            set.status = 401;
-            return { error: "Access key required", protected: true };
-          }
-        }
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
 
+        set.headers["Cache-Control"] = "no-store";
         const rows = await storage.getRequests(params.id, 100);
         return {
           id: endpoint.id,
@@ -645,7 +925,7 @@ export function createApp() {
 
     .get(
       "/api/endpoints/:id/requests",
-      async ({ params, query, headers, set }) => {
+      async ({ params, query, headers, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return { error: "Invalid endpoint ID" };
@@ -656,14 +936,16 @@ export function createApp() {
           return { error: "Endpoint not found" };
         }
 
-        if (isEndpointProtected(endpoint)) {
-          const accessKey = query.key || headers["x-access-key"];
-          if (!accessKey || !(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
-            set.status = 401;
-            return { error: "Access key required", protected: true };
-          }
-        }
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
 
+        set.headers["Cache-Control"] = "no-store";
         const rows = await storage.getRequests(params.id, 100);
         let requests = rows.map(mapRequest);
 
@@ -680,8 +962,12 @@ export function createApp() {
           requests = requests.filter((r) => {
             if (!r.body) return false;
             try {
-              const parsed = JSON.parse(r.body);
-              return query.body_key! in parsed;
+              const parsed: unknown = JSON.parse(r.body);
+              return (
+                parsed !== null &&
+                typeof parsed === "object" &&
+                Object.hasOwn(parsed, query.body_key!)
+              );
             } catch {
               return false;
             }
@@ -695,8 +981,13 @@ export function createApp() {
             requests = requests.filter((r) => {
               if (!r.body) return false;
               try {
-                const parsed = JSON.parse(r.body);
-                return String(parsed[key]) === value;
+                const parsed: unknown = JSON.parse(r.body);
+                return (
+                  parsed !== null &&
+                  typeof parsed === "object" &&
+                  Object.hasOwn(parsed, key) &&
+                  String((parsed as Record<string, unknown>)[key]) === value
+                );
               } catch {
                 return false;
               }
@@ -704,14 +995,14 @@ export function createApp() {
           }
         }
         if (query.query_key) {
-          requests = requests.filter((r) => query.query_key! in r.query);
+          requests = requests.filter((r) => Object.hasOwn(r.query, query.query_key!));
         }
         if (query.query_value) {
           const colonIdx = query.query_value.indexOf(":");
           if (colonIdx > 0) {
             const key = query.query_value.slice(0, colonIdx);
             const value = query.query_value.slice(colonIdx + 1);
-            requests = requests.filter((r) => r.query[key] === value);
+            requests = requests.filter((r) => Object.hasOwn(r.query, key) && r.query[key] === value);
           }
         }
         if (query.header_key) {
@@ -803,7 +1094,7 @@ export function createApp() {
 
     .get(
       "/api/endpoints/:id/stream",
-      async ({ params, query, headers, set }) => {
+      async ({ params, query, headers, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return { error: "Invalid endpoint ID" };
@@ -814,12 +1105,22 @@ export function createApp() {
           return { error: "Endpoint not found" };
         }
 
-        if (isEndpointProtected(endpoint)) {
-          const accessKey = query.key || headers["x-access-key"];
-          if (!accessKey || !(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
-            set.status = 401;
-            return { error: "Access key required", protected: true };
-          }
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
+
+        const endpointSubCount = subscribers.get(params.id)?.size ?? 0;
+        if (
+          endpointSubCount >= MAX_SUBSCRIBERS_PER_ENDPOINT ||
+          getTotalSubscribers() >= MAX_TOTAL_SUBSCRIBERS
+        ) {
+          set.status = 429;
+          return { error: "Too many active stream connections." };
         }
 
         return handleSse(params.id);
@@ -847,7 +1148,7 @@ export function createApp() {
 
     .delete(
       "/api/endpoints/:id/requests/:requestId",
-      async ({ params, query, headers, set }) => {
+      async ({ params, query, headers, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return { error: "Invalid endpoint ID" };
@@ -858,13 +1159,14 @@ export function createApp() {
           return { error: "Endpoint not found" };
         }
 
-        if (isEndpointProtected(endpoint)) {
-          const accessKey = query.key || headers["x-access-key"];
-          if (!accessKey || !(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
-            set.status = 401;
-            return { error: "Access key required", protected: true };
-          }
-        }
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
 
         const requestId = Number(params.requestId);
         const requestRow = await storage.getRequest(endpoint.id, requestId);
@@ -901,7 +1203,7 @@ export function createApp() {
 
     .delete(
       "/api/endpoints/:id/requests",
-      async ({ params, query, headers, set }) => {
+      async ({ params, query, headers, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return { error: "Invalid endpoint ID" };
@@ -912,13 +1214,14 @@ export function createApp() {
           return { error: "Endpoint not found" };
         }
 
-        if (isEndpointProtected(endpoint)) {
-          const accessKey = query.key || headers["x-access-key"];
-          if (!accessKey || !(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
-            set.status = 401;
-            return { error: "Access key required", protected: true };
-          }
-        }
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
 
         const deleted = await storage.deleteRequests(endpoint.id);
         if (deleted > 0) broadcast(endpoint.id, { type: "requests_cleared" });
@@ -947,7 +1250,7 @@ export function createApp() {
 
     .delete(
       "/api/endpoints/:id",
-      async ({ params, query, headers, set }) => {
+      async ({ params, query, headers, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return { error: "Invalid endpoint ID" };
@@ -958,13 +1261,14 @@ export function createApp() {
           return { error: "Endpoint not found" };
         }
 
-        if (isEndpointProtected(endpoint)) {
-          const accessKey = query.key || headers["x-access-key"];
-          if (!accessKey || !(await verifyAccessKey(accessKey, endpoint.password_hash!))) {
-            set.status = 401;
-            return { error: "Access key required", protected: true };
-          }
-        }
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
 
         await storage.deleteEndpoint(endpoint.id);
         broadcast(endpoint.id, { type: "endpoint_deleted" });
@@ -1006,12 +1310,25 @@ export function createApp() {
 
     .get(
       "/inspect/:id",
-      async ({ params, set }) => {
+      async ({ params, clientIp, set }) => {
         if (!isValidEndpointId(params.id)) {
           set.status = 400;
           return "Invalid endpoint ID";
         }
-        await ensureEndpoint(params.id);
+        const existing = await storage.getEndpoint(params.id);
+        if (!existing) {
+          const rateCheck = checkRateLimit(
+            endpointCreateLimiter,
+            clientIp,
+            RATE_LIMIT_MAX_ENDPOINT_CREATES
+          );
+          if (!rateCheck.allowed) {
+            set.status = 429;
+            set.headers["Retry-After"] = String(Math.ceil(rateCheck.resetIn / 1000));
+            return "Too many requests. Please slow down.";
+          }
+          await createEndpoint(params.id, false);
+        }
         const file = Bun.file(endpointHtmlPath);
         if (!(await file.exists())) {
           set.status = 500;
@@ -1083,7 +1400,7 @@ export function createApp() {
           return { error: "Too many requests. Please slow down." };
         }
 
-        return handleWebhookCapture(request, params.id, clientIp);
+        return handleWebhookCapture(request, params.id.toLowerCase(), clientIp);
       },
       {
         params: t.Object({ id: t.String() }),
@@ -1114,7 +1431,7 @@ export function createApp() {
           return { error: "Too many requests. Please slow down." };
         }
 
-        return handleWebhookCapture(request, params.id, clientIp);
+        return handleWebhookCapture(request, params.id.toLowerCase(), clientIp);
       },
       {
         params: t.Object({ id: t.String(), "*": t.String() }),

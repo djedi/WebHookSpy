@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { RedisAdapter } from "./redis";
+import { EndpointMissingError } from "../storage";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 
@@ -91,5 +92,32 @@ describe("RedisAdapter", async () => {
     await adapter.deleteEndpoint("redisep06");
     expect(await adapter.getEndpoint("redisep06")).toBeUndefined();
     expect(await adapter.getRequests("redisep06")).toHaveLength(0);
+  });
+
+  it("rejects saveRequest when endpoint is deleted or replaced (generation mismatch)", async () => {
+    const ep = await adapter.createEndpoint("redisep07", null);
+    await adapter.deleteEndpoint("redisep07");
+
+    await expect(
+      adapter.saveRequest({
+        endpoint_id: "redisep07",
+        method: "POST",
+        headers: "{}",
+        body: "late",
+        truncated: false,
+        query: null,
+        created_at: new Date().toISOString(),
+        path: "/redisep07",
+        ip: null,
+        expected_created_at: ep.created_at,
+      })
+    ).rejects.toBeInstanceOf(EndpointMissingError);
+
+    expect(await adapter.getEndpoint("redisep07")).toBeUndefined();
+    expect(await adapter.getRequests("redisep07")).toHaveLength(0);
+
+    // refreshExpiration on a deleted endpoint must not recreate a partial hash
+    await adapter.refreshExpiration("redisep07");
+    expect(await adapter.getEndpoint("redisep07")).toBeUndefined();
   });
 });

@@ -24,6 +24,13 @@ export type RequestRecord = {
   ip: string | null;
 };
 
+export class EndpointMissingError extends Error {
+  constructor(endpointId: string) {
+    super(`Endpoint not found or replaced: ${endpointId}`);
+    this.name = "EndpointMissingError";
+  }
+}
+
 export type NewRequestData = {
   endpoint_id: string;
   method: string;
@@ -34,6 +41,7 @@ export type NewRequestData = {
   created_at: string;
   path: string;
   ip: string | null;
+  expected_created_at?: string;
 };
 
 export interface StorageAdapter {

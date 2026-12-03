@@ -1,11 +1,42 @@
 import Redis from "ioredis";
 import type { StorageAdapter, EndpointRow, RequestRecord, NewRequestData } from "../storage";
-import { EXPIRATION_MS, MAX_REQUESTS_PER_ENDPOINT } from "../storage";
+import { EXPIRATION_MS, MAX_REQUESTS_PER_ENDPOINT, EndpointMissingError } from "../storage";
 
 // Redis key helpers
 const endpointKey = (id: string) => `endpoint:${id}`;
 const requestsKey = (id: string) => `requests:${id}`;
 const seqKey = (id: string) => `request_seq:${id}`;
+
+const SAVE_REQUEST_LUA = `
+local current = redis.call('HGET', KEYS[1], 'created_at')
+if not current then
+  return nil
+end
+if ARGV[1] ~= '' and current ~= ARGV[1] then
+  return nil
+end
+local id = redis.call('INCR', KEYS[3])
+local payload = '{"id":' .. tostring(id) .. ARGV[4]
+redis.call('ZADD', KEYS[2], id, payload)
+redis.call('HSET', KEYS[1], 'expires_at', ARGV[2])
+local unix = tonumber(ARGV[3])
+redis.call('EXPIREAT', KEYS[1], unix)
+redis.call('EXPIREAT', KEYS[2], unix)
+redis.call('EXPIREAT', KEYS[3], unix)
+return id
+`;
+
+const REFRESH_EXPIRATION_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'expires_at', ARGV[1])
+local unix = tonumber(ARGV[2])
+redis.call('EXPIREAT', KEYS[1], unix)
+redis.call('EXPIREAT', KEYS[2], unix)
+redis.call('EXPIREAT', KEYS[3], unix)
+return 1
+`;
 
 export class RedisAdapter implements StorageAdapter {
   private redis: Redis;
@@ -51,12 +82,15 @@ export class RedisAdapter implements StorageAdapter {
     const newExpiresAt = new Date(Date.now() + EXPIRATION_MS);
     const unixSeconds = Math.floor(newExpiresAt.getTime() / 1000);
 
-    await this.redis.hset(endpointKey(id), "expires_at", newExpiresAt.toISOString());
-    await Promise.all([
-      this.redis.expireat(endpointKey(id), unixSeconds),
-      this.redis.expireat(requestsKey(id), unixSeconds),
-      this.redis.expireat(seqKey(id), unixSeconds),
-    ]);
+    await this.redis.eval(
+      REFRESH_EXPIRATION_LUA,
+      3,
+      endpointKey(id),
+      requestsKey(id),
+      seqKey(id),
+      newExpiresAt.toISOString(),
+      String(unixSeconds)
+    );
   }
 
   async deleteEndpoint(id: string): Promise<void> {
@@ -68,9 +102,10 @@ export class RedisAdapter implements StorageAdapter {
   }
 
   async saveRequest(data: NewRequestData): Promise<RequestRecord> {
-    const id = await this.redis.incr(seqKey(data.endpoint_id));
-    const record: RequestRecord = {
-      id,
+    const newExpiresAt = new Date(Date.now() + EXPIRATION_MS);
+    const unixSeconds = Math.floor(newExpiresAt.getTime() / 1000);
+    const template: RequestRecord = {
+      id: 0,
       endpoint_id: data.endpoint_id,
       method: data.method,
       headers: data.headers,
@@ -81,8 +116,25 @@ export class RedisAdapter implements StorageAdapter {
       path: data.path,
       ip: data.ip,
     };
-    await this.redis.zadd(requestsKey(data.endpoint_id), id, JSON.stringify(record));
-    return record;
+    const jsonSuffix = JSON.stringify(template).slice('{"id":0'.length);
+    const result = await this.redis.eval(
+      SAVE_REQUEST_LUA,
+      3,
+      endpointKey(data.endpoint_id),
+      requestsKey(data.endpoint_id),
+      seqKey(data.endpoint_id),
+      data.expected_created_at ?? "",
+      newExpiresAt.toISOString(),
+      String(unixSeconds),
+      jsonSuffix
+    );
+    if (result === null || result === undefined) {
+      throw new EndpointMissingError(data.endpoint_id);
+    }
+    return {
+      ...template,
+      id: Number(result),
+    };
   }
 
   async getRequests(endpointId: string, limit = 100): Promise<RequestRecord[]> {

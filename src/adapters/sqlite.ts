@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import fs from "fs";
 import path from "path";
 import type { StorageAdapter, EndpointRow, RequestRecord, NewRequestData } from "../storage";
-import { EXPIRATION_MS, MAX_REQUESTS_PER_ENDPOINT } from "../storage";
+import { EXPIRATION_MS, MAX_REQUESTS_PER_ENDPOINT, EndpointMissingError } from "../storage";
 
 export class SqliteAdapter implements StorageAdapter {
   private db: Database;
@@ -13,6 +13,7 @@ export class SqliteAdapter implements StorageAdapter {
 
     this.db = new Database(dbPath, { create: true });
     this.db.run("PRAGMA journal_mode = WAL;");
+    this.db.run("PRAGMA foreign_keys = ON;");
     this.db.run(
       `CREATE TABLE IF NOT EXISTS endpoints (
         id TEXT PRIMARY KEY,
@@ -42,6 +43,8 @@ export class SqliteAdapter implements StorageAdapter {
       );`
     );
     this.db.run("CREATE INDEX IF NOT EXISTS idx_requests_endpoint ON requests(endpoint_id);");
+    // Purge any legacy orphaned requests created before foreign keys were enabled
+    this.db.run("DELETE FROM requests WHERE endpoint_id NOT IN (SELECT id FROM endpoints);");
   }
 
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
@@ -68,6 +71,7 @@ export class SqliteAdapter implements StorageAdapter {
   }
 
   async deleteEndpoint(id: string): Promise<void> {
+    this.db.run("DELETE FROM requests WHERE endpoint_id = ?", id);
     this.db.run("DELETE FROM endpoints WHERE id = ?", id);
   }
 
@@ -81,23 +85,44 @@ export class SqliteAdapter implements StorageAdapter {
   }
 
   async saveRequest(data: NewRequestData): Promise<RequestRecord> {
-    const stmt = this.db.prepare(
-      `INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    const result = stmt.run(
-      data.endpoint_id,
-      data.method,
-      data.headers,
-      data.body,
-      data.truncated ? 1 : 0,
-      data.query,
-      data.created_at,
-      data.path,
-      data.ip
-    );
+    const insertTx = this.db.transaction(() => {
+      if (data.expected_created_at !== undefined) {
+        const existing = this.db
+          .prepare<{ created_at: string }, string>("SELECT created_at FROM endpoints WHERE id = ? LIMIT 1")
+          .get(data.endpoint_id);
+        if (!existing || existing.created_at !== data.expected_created_at) {
+          throw new EndpointMissingError(data.endpoint_id);
+        }
+      }
+      const stmt = this.db.prepare(
+        `INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      try {
+        const result = stmt.run(
+          data.endpoint_id,
+          data.method,
+          data.headers,
+          data.body,
+          data.truncated ? 1 : 0,
+          data.query,
+          data.created_at,
+          data.path,
+          data.ip
+        );
+        return Number(result.lastInsertRowid);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes("FOREIGN KEY constraint failed")) {
+          throw new EndpointMissingError(data.endpoint_id);
+        }
+        throw error;
+      }
+    });
+
+    const id = insertTx();
     return {
-      id: Number(result.lastInsertRowid),
+      id,
       endpoint_id: data.endpoint_id,
       method: data.method,
       headers: data.headers,

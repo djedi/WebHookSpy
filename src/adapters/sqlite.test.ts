@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import { SqliteAdapter } from "./sqlite";
 
 const makeAdapter = () => new SqliteAdapter(":memory:");
@@ -70,6 +74,82 @@ describe("SqliteAdapter", () => {
       await adapter.createEndpoint("ep05", null);
       await adapter.deleteEndpoint("ep05");
       expect(await adapter.getEndpoint("ep05")).toBeUndefined();
+    });
+
+    it("deletes associated requests so they do not resurface if endpoint is recreated", async () => {
+      await adapter.createEndpoint("ep05b", null);
+      await adapter.saveRequest(makeRequestData("ep05b"));
+      expect((await adapter.getRequests("ep05b")).length).toBe(1);
+
+      await adapter.deleteEndpoint("ep05b");
+      expect((await adapter.getRequests("ep05b")).length).toBe(0);
+
+      await adapter.createEndpoint("ep05b", null);
+      expect((await adapter.getRequests("ep05b")).length).toBe(0);
+    });
+
+    it("purges legacy orphaned requests on startup migration", async () => {
+      const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "webhookspy-legacy-"));
+      const legacyDbPath = path.join(legacyDir, "legacy.sqlite");
+      try {
+        // Simulate a database created before PRAGMA foreign_keys = ON
+        const rawDb = new Database(legacyDbPath, { create: true });
+        rawDb.run("PRAGMA foreign_keys = OFF;");
+        rawDb.run(
+          `CREATE TABLE endpoints (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            password_hash TEXT
+          );`
+        );
+        rawDb.run(
+          `CREATE TABLE requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            endpoint_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            headers TEXT NOT NULL,
+            body TEXT,
+            truncated INTEGER DEFAULT 0,
+            query TEXT,
+            created_at TEXT NOT NULL,
+            path TEXT NOT NULL,
+            ip TEXT
+          );`
+        );
+        const now = new Date().toISOString();
+        rawDb.run(
+          "INSERT INTO endpoints (id, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?)",
+          "legacy01",
+          now,
+          now,
+          "hashed-secret"
+        );
+        rawDb.run(
+          "INSERT INTO requests (endpoint_id, method, headers, body, truncated, query, created_at, path, ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "legacy01",
+          "POST",
+          "{}",
+          "secret-payload",
+          0,
+          null,
+          now,
+          "/legacy01",
+          "127.0.0.1"
+        );
+        rawDb.run("DELETE FROM endpoints WHERE id = ?", "legacy01");
+        rawDb.close();
+
+        // Reopen with upgraded SqliteAdapter
+        const migrated = new SqliteAdapter(legacyDbPath);
+        expect((await migrated.getRequests("legacy01")).length).toBe(0);
+
+        // Recreating the same ID as public must not expose old requests
+        await migrated.createEndpoint("legacy01", null);
+        expect((await migrated.getRequests("legacy01")).length).toBe(0);
+      } finally {
+        fs.rmSync(legacyDir, { recursive: true, force: true });
+      }
     });
   });
 

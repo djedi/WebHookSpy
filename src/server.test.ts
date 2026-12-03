@@ -2,9 +2,11 @@ import type { Server } from "bun";
 import { beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import {
   ACCESS_KEY_PREFIX,
+  MAX_RATE_LIMIT_ENTRIES,
   addSecurityHeaders,
   checkRateLimit,
   createApp,
+  escapeHtml,
   generateAccessKey,
   isValidEndpointId,
   rateLimitResponse,
@@ -544,5 +546,326 @@ describe("internal handlers", () => {
   it("serveStaticPage returns null for unknown routes", async () => {
     const staticRes = await __test.serveStaticPage("/missing");
     expect(staticRes).toBeNull();
+  });
+});
+
+describe("security hardening", () => {
+  let appRequest: (path: string, init?: RequestInit) => Promise<Response>;
+
+  beforeAll(() => {
+    ({ request: appRequest } = createTestClient());
+  });
+
+  beforeEach(async () => {
+    await __test.resetState();
+  });
+
+  it("escapeHtml escapes HTML special characters", () => {
+    expect(escapeHtml(`<script>alert("x"&'y')</script>`)).toBe(
+      "&lt;script&gt;alert(&quot;x&quot;&amp;&#39;y&#39;)&lt;/script&gt;"
+    );
+  });
+
+  it("escapes reflected path and method in HTML capture page", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const req = new Request(`http://localhost/${endpoint.id}/a&b'c/<img src=x onerror=alert(1)>`, {
+      method: "GET",
+      headers: { Accept: "text/html" },
+    });
+    const mockServer = {
+      requestIP: () => ({ address: "127.0.0.1" }),
+    } as unknown as Server;
+    const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
+    const html = await response.text();
+    expect(html).not.toContain("<img");
+    expect(html).toContain("a&amp;b&#39;c");
+  });
+
+  it("blocks path traversal in serveStaticPage and /assets/*", async () => {
+    expect(await __test.serveStaticPage("/../package.json")).toBeNull();
+    expect(await __test.serveStaticPage("/%2e%2e/package.json")).toBeNull();
+    expect(await __test.serveStaticPage("/..%2fpackage.json")).toBeNull();
+    expect(await __test.serveStaticPage("/index.html\0.txt")).toBeNull();
+
+    const assetTraversal = await appRequest("/assets/..%2f..%2fpackage.json");
+    expect(assetTraversal.status).toBe(404);
+  });
+
+  it("ignores prototype properties in request filters and handles primitive JSON bodies", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    await appRequest(`/${endpoint.id}?foo=bar`, {
+      method: "POST",
+      body: JSON.stringify({ status: "ok" }),
+    });
+    await appRequest(`/${endpoint.id}`, {
+      method: "POST",
+      body: JSON.stringify("just-a-string"),
+    });
+
+    const protoBodyKey = await appRequest(`/api/endpoints/${endpoint.id}/requests?body_key=toString`);
+    expect(protoBodyKey.status).toBe(200);
+    expect(await protoBodyKey.json()).toEqual([]);
+
+    const protoBodyValue = await appRequest(
+      `/api/endpoints/${endpoint.id}/requests?body_value=constructor:function`
+    );
+    expect(protoBodyValue.status).toBe(200);
+    expect(await protoBodyValue.json()).toEqual([]);
+
+    const protoQueryKey = await appRequest(`/api/endpoints/${endpoint.id}/requests?query_key=toString`);
+    expect(protoQueryKey.status).toBe(200);
+    expect(await protoQueryKey.json()).toEqual([]);
+
+    const validBodyKey = await appRequest(`/api/endpoints/${endpoint.id}/requests?body_key=status`);
+    expect(validBodyKey.status).toBe(200);
+    expect((await validBodyKey.json()).length).toBe(1);
+  });
+
+  it("rate limits access key verification attempts on protected endpoints", async () => {
+    const { endpoint } = await __test.createEndpoint({ secure: true });
+    for (let i = 0; i < 30; i++) {
+      const res = await appRequest(`/api/endpoints/${endpoint.id}`, {
+        headers: { "x-access-key": "wrong-key" },
+      });
+      expect(res.status).toBe(401);
+    }
+    const blocked = await appRequest(`/api/endpoints/${endpoint.id}`, {
+      headers: { "x-access-key": "wrong-key" },
+    });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("Retry-After")).toBeTruthy();
+  });
+
+  it("rate limits auto-creation of new endpoints via /inspect/:id without blocking existing ones", async () => {
+    const firstId = "10000000000000000000000000000000";
+    for (let i = 0; i < 10; i++) {
+      const id = `1000000000000000000000000000000${i}`;
+      const res = await appRequest(`/inspect/${id}`);
+      expect(res.status).toBe(200);
+    }
+
+    // Creating an 11th new endpoint via /inspect/:id is rate limited
+    const blocked = await appRequest("/inspect/20000000000000000000000000000000");
+    expect(blocked.status).toBe(429);
+
+    // Viewing an already-existing endpoint still succeeds
+    const existing = await appRequest(`/inspect/${firstId}`);
+    expect(existing.status).toBe(200);
+  });
+
+  it("enforces per-endpoint SSE subscriber limit", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const openStreams: Response[] = [];
+    try {
+      for (let i = 0; i < 50; i++) {
+        const res = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
+        expect(res.status).toBe(200);
+        openStreams.push(res);
+      }
+      const blocked = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
+      expect(blocked.status).toBe(429);
+    } finally {
+      await Promise.all(openStreams.map((res) => res.body?.cancel()));
+    }
+  });
+
+  it("sets Cache-Control: no-store on sensitive API responses", async () => {
+    const createRes = await appRequest("/api/endpoints?secure=true", { method: "POST" });
+    expect(createRes.headers.get("Cache-Control")).toBe("no-store");
+    const created = await createRes.json();
+
+    const getRes = await appRequest(`/api/endpoints/${created.id}`, {
+      headers: { "x-access-key": created.accessKey },
+    });
+    expect(getRes.headers.get("Cache-Control")).toBe("no-store");
+
+    const reqsRes = await appRequest(`/api/endpoints/${created.id}/requests`, {
+      headers: { "x-access-key": created.accessKey },
+    });
+    expect(reqsRes.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("stops reading oversized streaming request bodies once MAX_BODY_BYTES is exceeded", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    let chunksPulled = 0;
+    const chunk = new Uint8Array(64 * 1024).fill(65); // 64KB per chunk
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled++;
+        if (chunksPulled > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    });
+
+    const req = new Request(`http://localhost/${endpoint.id}`, {
+      method: "POST",
+      body: stream,
+    });
+    const mockServer = {
+      requestIP: () => ({ address: "127.0.0.1" }),
+    } as unknown as Server;
+
+    const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
+    expect(response.status).toBe(200);
+    // 512KB / 64KB = 8 chunks + 1 chunk to detect overflow (well below 100)
+    expect(chunksPulled).toBeLessThanOrEqual(12);
+
+    const metadataRes = await __test.handleEndpointMetadata(endpoint.id);
+    const metadata = await metadataRes.json();
+    expect(metadata.requests[0].truncated).toBe(true);
+    expect(metadata.requests[0].body.length).toBe(512 * 1024);
+  });
+
+  it("rejects non-string validationCode in Azure Event Grid handshake", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const body = JSON.stringify([
+      {
+        eventType: "Microsoft.EventGrid.SubscriptionValidationEvent",
+        data: { validationCode: { nested: "object" } },
+      },
+    ]);
+    const response = await appRequest(`/${endpoint.id}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("Captured");
+  });
+
+  it("preserves active rate-limit counters when map reaches MAX_RATE_LIMIT_ENTRIES", () => {
+    const limiter = new Map<string, { count: number; resetTime: number }>();
+    const future = Date.now() + 60_000;
+
+    // Seed an already-limited IP first
+    limiter.set("192.0.2.1", { count: 10, resetTime: future });
+    for (let i = 1; i < MAX_RATE_LIMIT_ENTRIES; i++) {
+      limiter.set(`198.51.100.${i}`, { count: 1, resetTime: future });
+    }
+    expect(limiter.size).toBe(MAX_RATE_LIMIT_ENTRIES);
+
+    // An untracked IP is rejected without evicting existing entries
+    const untracked = checkRateLimit(limiter, "203.0.113.99", 10);
+    expect(untracked.allowed).toBe(false);
+    expect(limiter.size).toBe(MAX_RATE_LIMIT_ENTRIES);
+
+    // The already-limited IP must still be blocked
+    const returning = checkRateLimit(limiter, "192.0.2.1", 10);
+    expect(returning.allowed).toBe(false);
+  });
+
+  it("sets Cache-Control: no-store and shared security headers on SSE streams", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const response = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(response.headers.get("Content-Security-Policy")).toContain("default-src");
+    await response.body?.cancel();
+  });
+
+  it("aborts slow SSE subscribers when buffered payload exceeds per-stream or total budget", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const response = __test.handleSse(endpoint.id, 128, 256);
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+
+    // Broadcast a payload larger than the 128-byte buffer without reading from the stream
+    __test.broadcast(endpoint.id, { type: "request", payload: "x".repeat(512) });
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
+
+    // Stream should be aborted (erroring on read) rather than retaining queued chunks
+    const reader = response.body!.getReader();
+    await expect(reader.read()).rejects.toThrow("SSE buffer limit exceeded");
+  });
+
+  it("delivers compact request_available SSE event for 512KB bodies that expand beyond SSE limit", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    const sseRes = await appRequest(`/api/endpoints/${endpoint.id}/stream`);
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Consume initial ready event
+    const readyChunk = await reader.read();
+    expect(decoder.decode(readyChunk.value)).toContain("event: ready");
+
+    // 512 KiB of NUL bytes expands ~6x (~3 MiB) when JSON-escaped
+    const escapingHeavyBody = "\u0000".repeat(512 * 1024);
+    const captureRes = await appRequest(`/${endpoint.id}`, {
+      method: "POST",
+      body: escapingHeavyBody,
+    });
+    expect(captureRes.status).toBe(200);
+
+    const eventChunk = await reader.read();
+    expect(eventChunk.done).toBe(false);
+    const eventText = decoder.decode(eventChunk.value);
+    expect(eventText).toContain('"type":"request_available"');
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+    await reader.cancel();
+  });
+
+  it("bounds concurrent password operations and rejects overflow with PasswordQueueFullError", async () => {
+    const releases: Array<() => void> = [];
+    const jobs: Array<Promise<string>> = [];
+
+    // Fill 4 active + 16 queued = 20 in-flight slots
+    for (let i = 0; i < 20; i++) {
+      jobs.push(
+        __test.runPasswordOp(
+          () =>
+            new Promise<string>((resolve) => {
+              releases.push(() => resolve(`ok-${i}`));
+            })
+        )
+      );
+    }
+
+    // 21st concurrent job must be rejected immediately
+    await expect(__test.runPasswordOp(async () => "overflow")).rejects.toBeInstanceOf(
+      __test.PasswordQueueFullError
+    );
+
+    // Release all queued jobs and ensure they complete cleanly
+    while (releases.length > 0) {
+      const release = releases.shift()!;
+      release();
+      await Promise.resolve();
+    }
+    const results = await Promise.all(jobs);
+    expect(results).toHaveLength(20);
+  });
+
+  it("returns 404 cleanly if an endpoint is deleted mid-upload during streaming capture", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    let sentFirst = false;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (!sentFirst) {
+          sentFirst = true;
+          controller.enqueue(new TextEncoder().encode("part1-"));
+          // Delete the endpoint while the request body is still streaming
+          await __test.deleteEndpoint(endpoint.id);
+          return;
+        }
+        controller.enqueue(new TextEncoder().encode("part2"));
+        controller.close();
+      },
+    });
+
+    const req = new Request(`http://localhost/${endpoint.id}`, {
+      method: "POST",
+      body: stream,
+    });
+    const mockServer = {
+      requestIP: () => ({ address: "127.0.0.1" }),
+    } as unknown as Server;
+
+    const response = await __test.handleWebhookCapture(req, endpoint.id, mockServer);
+    expect(response.status).toBe(404);
   });
 });
