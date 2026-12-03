@@ -63,6 +63,56 @@ redis.call('EXPIREAT', KEYS[3], unix)
 return 1
 `;
 
+const DELETE_ENDPOINT_LUA = `
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
+  return -1
+end
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
+  return -1
+end
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+return 1
+`;
+
+const DELETE_REQUEST_LUA = `
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
+  return -1
+end
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
+  return -1
+end
+return redis.call('ZREMRANGEBYSCORE', KEYS[2], ARGV[2], ARGV[2])
+`;
+
+const DELETE_REQUESTS_LUA = `
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
+  return -1
+end
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
+  return -1
+end
+local count = redis.call('ZCARD', KEYS[2])
+if count > 0 then
+  redis.call('DEL', KEYS[2])
+end
+return count
+`;
+
 export class RedisAdapter implements StorageAdapter {
   private redis: Redis;
 
@@ -125,8 +175,22 @@ export class RedisAdapter implements StorageAdapter {
     );
   }
 
-  async deleteEndpoint(id: string): Promise<void> {
-    await this.redis.del(endpointKey(id), requestsKey(id), seqKey(id));
+  async deleteEndpoint(id: string, expectedGeneration?: string): Promise<void> {
+    if (expectedGeneration === undefined) {
+      await this.redis.del(endpointKey(id), requestsKey(id), seqKey(id));
+      return;
+    }
+    const result = await this.redis.eval(
+      DELETE_ENDPOINT_LUA,
+      3,
+      endpointKey(id),
+      requestsKey(id),
+      seqKey(id),
+      expectedGeneration
+    );
+    if (Number(result) < 0) {
+      throw new EndpointMissingError(id);
+    }
   }
 
   async cleanupExpired(): Promise<void> {
@@ -179,16 +243,47 @@ export class RedisAdapter implements StorageAdapter {
     return items.length ? (JSON.parse(items[0]) as RequestRecord) : undefined;
   }
 
-  async deleteRequest(endpointId: string, requestId: number): Promise<boolean> {
-    const removed = await this.redis.zremrangebyscore(requestsKey(endpointId), requestId, requestId);
-    return removed > 0;
+  async deleteRequest(
+    endpointId: string,
+    requestId: number,
+    expectedGeneration?: string
+  ): Promise<boolean> {
+    if (expectedGeneration === undefined) {
+      const removed = await this.redis.zremrangebyscore(requestsKey(endpointId), requestId, requestId);
+      return removed > 0;
+    }
+    const result = await this.redis.eval(
+      DELETE_REQUEST_LUA,
+      2,
+      endpointKey(endpointId),
+      requestsKey(endpointId),
+      expectedGeneration,
+      String(requestId)
+    );
+    if (Number(result) < 0) {
+      throw new EndpointMissingError(endpointId);
+    }
+    return Number(result) > 0;
   }
 
-  async deleteRequests(endpointId: string): Promise<number> {
-    const count = await this.redis.zcard(requestsKey(endpointId));
-    // Keep seqKey intact so request IDs remain strictly monotonic for the endpoint's lifetime
-    if (count > 0) await this.redis.del(requestsKey(endpointId));
-    return count;
+  async deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number> {
+    if (expectedGeneration === undefined) {
+      const count = await this.redis.zcard(requestsKey(endpointId));
+      // Keep seqKey intact so request IDs remain strictly monotonic for the endpoint's lifetime
+      if (count > 0) await this.redis.del(requestsKey(endpointId));
+      return count;
+    }
+    const result = await this.redis.eval(
+      DELETE_REQUESTS_LUA,
+      2,
+      endpointKey(endpointId),
+      requestsKey(endpointId),
+      expectedGeneration
+    );
+    if (Number(result) < 0) {
+      throw new EndpointMissingError(endpointId);
+    }
+    return Number(result);
   }
 
   async pruneRequests(endpointId: string): Promise<void> {

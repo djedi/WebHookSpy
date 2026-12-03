@@ -57,7 +57,7 @@ const MAX_SSE_EVENT_BYTES = 1024 * 1024;
 const SSE_DRAIN_TIMEOUT_MS = 1_000;
 const SSE_TERMINAL_RESERVE_BYTES = 128;
 const MAX_BATCH_REQUEST_IDS = 20;
-const MAX_BATCH_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_BATCH_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 // Password hashing / verification concurrency limits (Argon2id uses ~64MiB per job)
 const MAX_CONCURRENT_PASSWORD_OPS = 4;
@@ -186,6 +186,7 @@ const limiterLastSweep = new WeakMap<
 const subscribers = new Map<string, Set<Subscriber>>();
 const drainingSubscribers = new Set<Subscriber>();
 const deletedGenerations = new Map<string, number>();
+const clearedUpToId = new Map<string, number>();
 let lastCleanup = 0;
 
 const encoder = new TextEncoder();
@@ -633,13 +634,17 @@ async function handleWebhookCapture(
   await Promise.all([storage.refreshExpiration(endpoint.id), storage.pruneRequests(endpoint.id)]);
 
   const generation = endpoint.generation ?? endpoint.created_at;
-  const mapped = mapRequest(row);
-  const fullEventPayload = { type: "request", request: mapped };
-  const serializedSize = encoder.encode(`data: ${JSON.stringify(fullEventPayload)}\n\n`).byteLength;
-  if (serializedSize > MAX_SSE_EVENT_BYTES) {
-    broadcast(endpoint.id, generation, { type: "request_available", requestId: row.id });
-  } else {
-    broadcast(endpoint.id, generation, fullEventPayload);
+  const genKey = subscriberKey(endpoint.id, generation);
+  // Skip broadcasting if a concurrent clear already wiped up through this request ID
+  if (row.id > (clearedUpToId.get(genKey) ?? 0)) {
+    const mapped = mapRequest(row);
+    const fullEventPayload = { type: "request", request: mapped };
+    const serializedSize = encoder.encode(`data: ${JSON.stringify(fullEventPayload)}\n\n`).byteLength;
+    if (serializedSize > MAX_SSE_EVENT_BYTES) {
+      broadcast(endpoint.id, generation, { type: "request_available", requestId: row.id });
+    } else {
+      broadcast(endpoint.id, generation, fullEventPayload);
+    }
   }
 
   // Azure Event Grid validation handshake
@@ -898,6 +903,7 @@ export const __test = {
     subscribers.clear();
     drainingSubscribers.clear();
     deletedGenerations.clear();
+    clearedUpToId.clear();
     lastCleanup = 0;
     return storage.clearAll();
   },
@@ -1454,15 +1460,24 @@ export function createApp() {
         );
         if (authError) return authError;
 
+        const generation = endpoint.generation ?? endpoint.created_at;
         const requestId = Number(params.requestId);
-        const requestRow = await storage.getRequest(endpoint.id, requestId);
-        if (!requestRow) {
+        let removed: boolean;
+        try {
+          removed = await storage.deleteRequest(endpoint.id, requestId, generation);
+        } catch (error) {
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
+        if (!removed) {
           set.status = 404;
           return { error: "Request not found" };
         }
 
-        await storage.deleteRequest(endpoint.id, requestId);
-        broadcast(endpoint.id, endpoint.generation ?? endpoint.created_at, {
+        broadcast(endpoint.id, generation, {
           type: "request_deleted",
           requestId,
         });
@@ -1512,10 +1527,26 @@ export function createApp() {
         );
         if (authError) return authError;
 
-        const deleted = await storage.deleteRequests(endpoint.id);
+        const generation = endpoint.generation ?? endpoint.created_at;
+        const genKey = subscriberKey(endpoint.id, generation);
+        const latestBeforeClear = (await storage.getRequests(endpoint.id, 1))[0]?.id ?? 0;
+        let deleted: number;
+        try {
+          deleted = await storage.deleteRequests(endpoint.id, generation);
+        } catch (error) {
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
+        if (latestBeforeClear > 0) {
+          clearedUpToId.set(genKey, Math.max(clearedUpToId.get(genKey) ?? 0, latestBeforeClear));
+        }
         if (deleted > 0) {
-          broadcast(endpoint.id, endpoint.generation ?? endpoint.created_at, {
+          broadcast(endpoint.id, generation, {
             type: "requests_cleared",
+            clearedUpToId: clearedUpToId.get(genKey) ?? latestBeforeClear,
           });
         }
         return { success: true, deleted };
@@ -1564,8 +1595,19 @@ export function createApp() {
         if (authError) return authError;
 
         const generation = endpoint.generation ?? endpoint.created_at;
-        deletedGenerations.set(subscriberKey(endpoint.id, generation), Date.now() + 60_000);
-        await storage.deleteEndpoint(endpoint.id);
+        const genKey = subscriberKey(endpoint.id, generation);
+        deletedGenerations.set(genKey, Date.now() + 5_000);
+        try {
+          await storage.deleteEndpoint(endpoint.id, generation);
+        } catch (error) {
+          deletedGenerations.delete(genKey);
+          if (error instanceof EndpointMissingError) {
+            set.status = 404;
+            return { error: "Endpoint not found" };
+          }
+          throw error;
+        }
+        clearedUpToId.delete(genKey);
         broadcast(endpoint.id, generation, { type: "endpoint_deleted" }, true);
         closeSubscribers(endpoint.id, generation);
         return { success: true };

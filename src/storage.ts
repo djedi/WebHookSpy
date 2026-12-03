@@ -49,13 +49,13 @@ export interface StorageAdapter {
   getEndpoint(id: string): Promise<EndpointRow | undefined>;
   createEndpoint(id: string, passwordHash: string | null): Promise<EndpointRow>;
   refreshExpiration(id: string): Promise<void>;
-  deleteEndpoint(id: string): Promise<void>;
+  deleteEndpoint(id: string, expectedGeneration?: string): Promise<void>;
   cleanupExpired(): Promise<void>;
   saveRequest(data: NewRequestData): Promise<RequestRecord>;
   getRequests(endpointId: string, limit?: number): Promise<RequestRecord[]>;
   getRequest(endpointId: string, requestId: number): Promise<RequestRecord | undefined>;
-  deleteRequest(endpointId: string, requestId: number): Promise<boolean>;
-  deleteRequests(endpointId: string): Promise<number>;
+  deleteRequest(endpointId: string, requestId: number, expectedGeneration?: string): Promise<boolean>;
+  deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number>;
   pruneRequests(endpointId: string): Promise<void>;
   clearAll(): Promise<void>;
 }

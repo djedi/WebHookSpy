@@ -142,6 +142,31 @@ describe("RedisAdapter", async () => {
         })
       ).rejects.toBeInstanceOf(EndpointMissingError);
       expect(await adapter.getRequests("redisep07")).toHaveLength(0);
+
+      // Stale-generation delete/clear must reject and preserve the replacement endpoint & its requests
+      const newReq = await adapter.saveRequest({
+        endpoint_id: "redisep07",
+        method: "POST",
+        headers: "{}",
+        body: "keep-me",
+        truncated: false,
+        query: null,
+        created_at: new Date().toISOString(),
+        path: "/redisep07",
+        ip: null,
+        expected_generation: replacement.generation,
+      });
+      await expect(adapter.deleteRequest("redisep07", newReq.id, ep.generation)).rejects.toBeInstanceOf(
+        EndpointMissingError
+      );
+      await expect(adapter.deleteRequests("redisep07", ep.generation)).rejects.toBeInstanceOf(
+        EndpointMissingError
+      );
+      await expect(adapter.deleteEndpoint("redisep07", ep.generation)).rejects.toBeInstanceOf(
+        EndpointMissingError
+      );
+      expect((await adapter.getEndpoint("redisep07"))?.generation).toBe(replacement.generation);
+      expect(await adapter.getRequests("redisep07")).toHaveLength(1);
     } finally {
       setSystemTime();
     }

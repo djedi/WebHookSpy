@@ -463,6 +463,7 @@ noindex: true
       pendingRetryAfterUntil: 0,
       pendingRetries: new Map(),
       deletedRequestIds: new Set(),
+      clearedUpToId: 0,
       clearGeneration: 0,
       clearingRequests: false,
       deletingRequestId: null,
@@ -603,11 +604,18 @@ noindex: true
             if (payload.requestId == null) return;
             const reqId = payload.requestId;
             if (
+              reqId > this.clearedUpToId &&
               !this.deletedRequestIds.has(reqId) &&
               !this.requests.some((r) => r.id === reqId) &&
               !this.pendingRequestIds.includes(reqId)
             ) {
               this.pendingRequestIds.push(reqId);
+              // Keep only the newest 100 pending IDs so aged-out captures are discarded
+              if (this.pendingRequestIds.length > 100) {
+                this.pendingRequestIds.sort((a, b) => a - b);
+                const dropped = this.pendingRequestIds.splice(0, this.pendingRequestIds.length - 100);
+                for (const oldId of dropped) this.pendingRetries.delete(oldId);
+              }
               // Set coalesce deadline once on the first arrival so continuous events never starve catch-up
               if (this.pendingCoalesceDeadline === 0) {
                 this.pendingCoalesceDeadline = Date.now() + 2500;
@@ -618,11 +626,14 @@ noindex: true
             if (payload.requestId == null) return;
             this.deletedRequestIds.add(payload.requestId);
             this.pendingRequestIds = this.pendingRequestIds.filter((id) => id !== payload.requestId);
+            this.pendingRetries.delete(payload.requestId);
             this.requests = this.requests.filter((request) => request.id !== payload.requestId);
             if (this.selectedRequest?.id === payload.requestId) {
               this.selectedRequest = this.requests[0] || null;
             }
           } else if (payload.type === "requests_cleared") {
+            const maxLocalId = this.requests.reduce((max, r) => (r.id > max ? r.id : max), 0);
+            this.clearedUpToId = Math.max(this.clearedUpToId, payload.clearedUpToId || 0, maxLocalId);
             this.clearGeneration++;
             this.resetPendingQueue();
             this.deletedRequestIds.clear();
@@ -680,12 +691,17 @@ noindex: true
       mergeCapturedRequests(incomingList) {
         const byId = new Map();
         for (const existing of this.requests) {
-          if (!this.deletedRequestIds.has(existing.id)) {
+          if (existing.id > this.clearedUpToId && !this.deletedRequestIds.has(existing.id)) {
             byId.set(existing.id, existing);
           }
         }
         for (const entry of incomingList) {
-          if (entry && entry.id != null && !this.deletedRequestIds.has(entry.id)) {
+          if (
+            entry &&
+            entry.id != null &&
+            entry.id > this.clearedUpToId &&
+            !this.deletedRequestIds.has(entry.id)
+          ) {
             byId.set(entry.id, entry);
           }
         }
@@ -715,9 +731,16 @@ noindex: true
               this.ensurePendingTimer();
               break;
             }
-            // Drop any IDs already present or deleted before fetching
+            // Drop any IDs already present, deleted, cleared, or aged out of the 100-request retention window
+            const retentionFloor =
+              this.requests.length >= 100 ? this.requests[this.requests.length - 1].id : 0;
             this.pendingRequestIds = this.pendingRequestIds.filter((id) => {
-              if (this.deletedRequestIds.has(id) || this.requests.some((r) => r.id === id)) {
+              if (
+                id <= this.clearedUpToId ||
+                (retentionFloor > 0 && id < retentionFloor) ||
+                this.deletedRequestIds.has(id) ||
+                this.requests.some((r) => r.id === id)
+              ) {
                 this.pendingRetries.delete(id);
                 return false;
               }
@@ -882,6 +905,9 @@ noindex: true
             const payload = await response.json().catch(() => ({}));
             throw new Error(payload.error || "Unable to delete request.");
           }
+          this.deletedRequestIds.add(requestId);
+          this.pendingRequestIds = this.pendingRequestIds.filter((id) => id !== requestId);
+          this.pendingRetries.delete(requestId);
           this.requests = this.requests.filter((entry) => entry.id !== requestId);
           if (this.selectedRequest?.id === requestId) {
             this.selectedRequest = this.requests[0] || null;
@@ -906,6 +932,11 @@ noindex: true
             const payload = await response.json().catch(() => ({}));
             throw new Error(payload.error || "Unable to clear requests.");
           }
+          const maxLocalId = this.requests.reduce((max, r) => (r.id > max ? r.id : max), 0);
+          this.clearedUpToId = Math.max(this.clearedUpToId, maxLocalId);
+          this.clearGeneration++;
+          this.resetPendingQueue();
+          this.deletedRequestIds.clear();
           this.requests = [];
           this.selectedRequest = null;
         } catch (error) {

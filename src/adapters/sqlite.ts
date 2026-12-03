@@ -83,9 +83,26 @@ export class SqliteAdapter implements StorageAdapter {
     this.db.run("UPDATE endpoints SET expires_at = ? WHERE id = ?", newExpiresAt, id);
   }
 
-  async deleteEndpoint(id: string): Promise<void> {
-    this.db.run("DELETE FROM requests WHERE endpoint_id = ?", id);
-    this.db.run("DELETE FROM endpoints WHERE id = ?", id);
+  private assertGeneration(id: string, expectedGeneration?: string): void {
+    if (expectedGeneration === undefined) return;
+    const existing = this.db
+      .prepare<{ created_at: string; generation: string | null }, string>(
+        "SELECT created_at, generation FROM endpoints WHERE id = ? LIMIT 1"
+      )
+      .get(id);
+    const currentGeneration = existing ? (existing.generation ?? existing.created_at) : undefined;
+    if (!existing || currentGeneration !== expectedGeneration) {
+      throw new EndpointMissingError(id);
+    }
+  }
+
+  async deleteEndpoint(id: string, expectedGeneration?: string): Promise<void> {
+    const deleteTx = this.db.transaction(() => {
+      this.assertGeneration(id, expectedGeneration);
+      this.db.run("DELETE FROM requests WHERE endpoint_id = ?", id);
+      this.db.run("DELETE FROM endpoints WHERE id = ?", id);
+    });
+    deleteTx();
   }
 
   async cleanupExpired(): Promise<void> {
@@ -165,18 +182,30 @@ export class SqliteAdapter implements StorageAdapter {
     return (stmt.get(endpointId, requestId) as RequestRecord | null) ?? undefined;
   }
 
-  async deleteRequest(endpointId: string, requestId: number): Promise<boolean> {
-    const result = this.db.run(
-      "DELETE FROM requests WHERE endpoint_id = ? AND id = ?",
-      endpointId,
-      requestId
-    );
-    return Number(result.changes) > 0;
+  async deleteRequest(
+    endpointId: string,
+    requestId: number,
+    expectedGeneration?: string
+  ): Promise<boolean> {
+    const deleteTx = this.db.transaction(() => {
+      this.assertGeneration(endpointId, expectedGeneration);
+      const result = this.db.run(
+        "DELETE FROM requests WHERE endpoint_id = ? AND id = ?",
+        endpointId,
+        requestId
+      );
+      return Number(result.changes) > 0;
+    });
+    return deleteTx();
   }
 
-  async deleteRequests(endpointId: string): Promise<number> {
-    const result = this.db.prepare("DELETE FROM requests WHERE endpoint_id = ?").run(endpointId);
-    return Number(result.changes ?? 0);
+  async deleteRequests(endpointId: string, expectedGeneration?: string): Promise<number> {
+    const clearTx = this.db.transaction(() => {
+      this.assertGeneration(endpointId, expectedGeneration);
+      const result = this.db.prepare("DELETE FROM requests WHERE endpoint_id = ?").run(endpointId);
+      return Number(result.changes ?? 0);
+    });
+    return clearTx();
   }
 
   async pruneRequests(endpointId: string): Promise<void> {

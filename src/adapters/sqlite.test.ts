@@ -171,6 +171,23 @@ describe("SqliteAdapter", () => {
         ).rejects.toBeInstanceOf(EndpointMissingError);
 
         expect((await adapter.getRequests("ep05c")).length).toBe(0);
+
+        // Stale-generation delete/clear must reject and preserve the replacement endpoint & its requests
+        const newReq = await adapter.saveRequest({
+          ...makeRequestData("ep05c"),
+          expected_generation: replacement.generation,
+        });
+        await expect(adapter.deleteRequest("ep05c", newReq.id, first.generation)).rejects.toBeInstanceOf(
+          EndpointMissingError
+        );
+        await expect(adapter.deleteRequests("ep05c", first.generation)).rejects.toBeInstanceOf(
+          EndpointMissingError
+        );
+        await expect(adapter.deleteEndpoint("ep05c", first.generation)).rejects.toBeInstanceOf(
+          EndpointMissingError
+        );
+        expect((await adapter.getEndpoint("ep05c"))?.generation).toBe(replacement.generation);
+        expect((await adapter.getRequests("ep05c")).length).toBe(1);
       } finally {
         setSystemTime();
       }

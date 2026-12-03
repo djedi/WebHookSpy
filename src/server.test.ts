@@ -994,27 +994,42 @@ describe("security hardening", () => {
   it("reserves per-subscriber global SSE headroom so multi-subscriber deletion succeeds on a saturated global queue", async () => {
     const { endpoint } = await __test.createEndpoint();
     const gen = endpoint.generation ?? endpoint.created_at;
-    // 5 subscribers * 128B reserve = 640B reserved out of 2048B global cap (normal global limit = 1408B)
+    // 5 subscribers * 128B reserve = 640B reserved out of 2048B global cap (normal global limit = 1408B; old flat reserve was 1920B)
     const streams = Array.from({ length: 5 }, () => __test.handleSse(endpoint.id, gen, 1024, 2048, 200));
-    // Fill each subscriber with ~220B (5 * 244B total = ~1220B, near the 1408B normal global limit)
-    __test.broadcast(endpoint.id, gen, { type: "request", payload: "q".repeat(180) });
+    // Fill each subscriber with ~240B -> 5 * 264B = ~1320B total (safely below 1408B)
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "q".repeat(200) });
     expect(__test.getSubscriberCount(endpoint.id)).toBe(5);
+    expect(__test.getTotalSseBufferedBytes()).toBeGreaterThan(1200);
+    expect(__test.getTotalSseBufferedBytes()).toBeLessThanOrEqual(1408);
 
-    // Broadcast terminal endpoint_deleted to all 5 subscribers
+    // Next normal broadcast (~120B per stream) would push total to ~1440B (below old 1920B flat limit,
+    // but above the 1408B subscriber-scaled limit), proving the per-subscriber global reserve is enforced
+    __test.broadcast(endpoint.id, gen, { type: "request", payload: "w".repeat(80) });
+    expect(__test.getSubscriberCount(endpoint.id)).toBeLessThan(5);
+
+    // Broadcast terminal endpoint_deleted to all remaining subscribers — every survivor receives it cleanly
+    const survivingCount = __test.getSubscriberCount(endpoint.id);
+    expect(survivingCount).toBeGreaterThan(0);
     __test.broadcast(endpoint.id, gen, { type: "endpoint_deleted" }, true);
     __test.closeSubscribers(endpoint.id, gen);
 
     const decoder = new TextDecoder();
+    let deliveredCount = 0;
     for (const stream of streams) {
       const reader = stream.body!.getReader();
       let combined = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        combined += decoder.decode(value);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          combined += decoder.decode(value);
+        }
+        if (combined.includes('"type":"endpoint_deleted"')) deliveredCount++;
+      } catch {
+        // Streams aborted at the normal-send admission boundary reject on read
       }
-      expect(combined).toContain('"type":"endpoint_deleted"');
     }
+    expect(deliveredCount).toBe(survivingCount);
     expect(__test.getTotalSubscribers()).toBe(0);
   });
 
@@ -1046,10 +1061,11 @@ describe("security hardening", () => {
 
   it("supports bounded batch request lookup via ?ids= with size truncation header", async () => {
     const { endpoint, accessKey } = await __test.createEndpoint({ secure: true });
-    // Two 512KB NUL-filled bodies expand to ~3MB each (~6MB combined > 4MB batch cap)
+    // Six 512KB NUL-filled bodies expand to ~3.07MB each (~18.4MB combined > 16MB batch cap; 5 fit)
     const heavy = "\u0000".repeat(512 * 1024);
-    await appRequest(`/${endpoint.id}`, { method: "POST", body: heavy });
-    await appRequest(`/${endpoint.id}`, { method: "POST", body: heavy });
+    for (let i = 0; i < 6; i++) {
+      await appRequest(`/${endpoint.id}`, { method: "POST", body: heavy });
+    }
     const meta = await (await __test.handleEndpointMetadata(endpoint.id)).json();
     const ids = meta.requests.map((r: { id: number }) => r.id);
 
@@ -1060,7 +1076,7 @@ describe("security hardening", () => {
     expect(batchRes.headers.get("Cache-Control")).toBe("no-store");
     expect(batchRes.headers.get("X-Batch-Truncated")).toBe("true");
     const items = await batchRes.json();
-    expect(items).toHaveLength(1);
+    expect(items).toHaveLength(5);
     expect(items[0].id).toBe(ids[0]);
   });
 
