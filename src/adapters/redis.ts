@@ -5,6 +5,8 @@ import { EXPIRATION_MS, MAX_REQUESTS_PER_ENDPOINT, EndpointMissingError } from "
 // Redis key helpers
 const endpointKey = (id: string) => `endpoint:${id}`;
 const requestsKey = (id: string) => `requests:${id}`;
+const requestIdsKey = (id: string) => `request_ids:${id}`;
+const quarantinedRequestsKey = (id: string) => `quarantined_requests:${id}`;
 const seqKey = (id: string) => `request_seq:${id}`;
 
 const CREATE_ENDPOINT_IF_ABSENT_LUA = `
@@ -19,8 +21,8 @@ if redis.call('EXISTS', KEYS[1]) == 1 and
     redis.call('HGET', KEYS[1], 'generation')
   }
 end
--- Purge any legacy orphaned requests, sequence, or partial endpoint hash before publishing
-redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+-- Purge any legacy orphaned requests, ID index, sequence, or partial endpoint hash before publishing
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
 redis.call('HSET', KEYS[1],
   'id', ARGV[1],
   'created_at', ARGV[2],
@@ -47,11 +49,16 @@ end
 local id = redis.call('INCR', KEYS[3])
 local payload = '{"id":' .. tostring(id) .. ARGV[4]
 redis.call('ZADD', KEYS[2], id, payload)
+redis.call('ZADD', KEYS[4], id, tostring(id))
 local maxReqs = tonumber(ARGV[5])
 if maxReqs and maxReqs > 0 then
   local count = redis.call('ZCARD', KEYS[2])
   if count > maxReqs then
     redis.call('ZREMRANGEBYRANK', KEYS[2], 0, count - maxReqs - 1)
+  end
+  local idCount = redis.call('ZCARD', KEYS[4])
+  if idCount > maxReqs then
+    redis.call('ZREMRANGEBYRANK', KEYS[4], 0, idCount - maxReqs - 1)
   end
 end
 redis.call('HSET', KEYS[1], 'expires_at', ARGV[2])
@@ -59,6 +66,7 @@ local unix = tonumber(ARGV[3])
 redis.call('EXPIREAT', KEYS[1], unix)
 redis.call('EXPIREAT', KEYS[2], unix)
 redis.call('EXPIREAT', KEYS[3], unix)
+redis.call('EXPIREAT', KEYS[4], unix)
 return id
 `;
 
@@ -71,6 +79,7 @@ local unix = tonumber(ARGV[2])
 redis.call('EXPIREAT', KEYS[1], unix)
 redis.call('EXPIREAT', KEYS[2], unix)
 redis.call('EXPIREAT', KEYS[3], unix)
+redis.call('EXPIREAT', KEYS[4], unix)
 return 1
 `;
 
@@ -86,7 +95,7 @@ end
 if ARGV[1] ~= '' and gen ~= ARGV[1] then
   return -1
 end
-redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])
 return 1
 `;
 
@@ -102,6 +111,7 @@ end
 if ARGV[1] ~= '' and gen ~= ARGV[1] then
   return -1
 end
+redis.call('ZREMRANGEBYSCORE', KEYS[3], ARGV[2], ARGV[2])
 return redis.call('ZREMRANGEBYSCORE', KEYS[2], ARGV[2], ARGV[2])
 `;
 
@@ -118,13 +128,20 @@ if ARGV[1] ~= '' and gen ~= ARGV[1] then
   return {-1, 0}
 end
 local count = redis.call('ZCARD', KEYS[2])
-local top = redis.call('ZREVRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local top = redis.call('ZREVRANGE', KEYS[3], 0, 0)
 local maxId = 0
-if top and #top >= 2 then
-  maxId = tonumber(top[2]) or 0
+if top and #top >= 1 then
+  maxId = tonumber(top[1]) or 0
+elseif count > 0 then
+  local fallbackTop = redis.call('ZREVRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if fallbackTop and #fallbackTop >= 2 then
+    maxId = tonumber(fallbackTop[2]) or 0
+  end
 end
 if count > 0 then
-  redis.call('DEL', KEYS[2])
+  redis.call('DEL', KEYS[2], KEYS[3])
+else
+  redis.call('DEL', KEYS[3])
 end
 return {count, maxId}
 `;
@@ -145,8 +162,13 @@ if gen == '' then
   -- Legacy pre-upgrade endpoint hash: stamp a generation and quarantine ambiguous legacy captures on public endpoints
   gen = ARGV[1]
   redis.call('HSET', KEYS[1], 'generation', gen)
-  if pw == '' then
-    redis.call('DEL', KEYS[2])
+  if pw == '' and redis.call('EXISTS', KEYS[2]) == 1 then
+    local ttl = redis.call('PTTL', KEYS[1])
+    redis.call('RENAME', KEYS[2], KEYS[3])
+    if ttl and ttl > 0 then
+      redis.call('PEXPIRE', KEYS[3], ttl)
+    end
+    redis.call('DEL', KEYS[4])
   end
 end
 return { id, created, expires, pw, gen }
@@ -179,10 +201,11 @@ end
 if ARGV[1] ~= '' and gen ~= ARGV[1] then
   return nil
 end
-local raw = redis.call('ZREVRANGE', KEYS[2], 0, tonumber(ARGV[2]) - 1, 'WITHSCORES')
+-- Read directly from the lightweight ID-only sorted set (never materializes request bodies)
+local rawIds = redis.call('ZREVRANGE', KEYS[2], 0, tonumber(ARGV[2]) - 1)
 local ids = {}
-for i = 2, #raw, 2 do
-  ids[#ids + 1] = tonumber(raw[i])
+for i = 1, #rawIds do
+  ids[i] = tonumber(rawIds[i])
 end
 return ids
 `;
@@ -213,9 +236,11 @@ export class RedisAdapter implements StorageAdapter {
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
     const result = (await this.redis.eval(
       GET_ENDPOINT_AND_UPGRADE_LUA,
-      2,
+      4,
       endpointKey(id),
       requestsKey(id),
+      quarantinedRequestsKey(id),
+      requestIdsKey(id),
       crypto.randomUUID()
     )) as [string, string, string, string, string] | null;
     if (!result) return undefined;
@@ -236,10 +261,11 @@ export class RedisAdapter implements StorageAdapter {
 
     const result = (await this.redis.eval(
       CREATE_ENDPOINT_IF_ABSENT_LUA,
-      3,
+      4,
       endpointKey(id),
       requestsKey(id),
       seqKey(id),
+      requestIdsKey(id),
       id,
       now.toISOString(),
       expiresAt.toISOString(),
@@ -263,10 +289,11 @@ export class RedisAdapter implements StorageAdapter {
 
     await this.redis.eval(
       REFRESH_EXPIRATION_LUA,
-      3,
+      4,
       endpointKey(id),
       requestsKey(id),
       seqKey(id),
+      requestIdsKey(id),
       newExpiresAt.toISOString(),
       String(unixSeconds)
     );
@@ -274,15 +301,16 @@ export class RedisAdapter implements StorageAdapter {
 
   async deleteEndpoint(id: string, expectedGeneration?: string): Promise<void> {
     if (expectedGeneration === undefined) {
-      await this.redis.del(endpointKey(id), requestsKey(id), seqKey(id));
+      await this.redis.del(endpointKey(id), requestsKey(id), seqKey(id), requestIdsKey(id));
       return;
     }
     const result = await this.redis.eval(
       DELETE_ENDPOINT_LUA,
-      3,
+      4,
       endpointKey(id),
       requestsKey(id),
       seqKey(id),
+      requestIdsKey(id),
       expectedGeneration
     );
     if (Number(result) < 0) {
@@ -313,10 +341,11 @@ export class RedisAdapter implements StorageAdapter {
     const pruneLimit = data.expected_generation !== undefined ? MAX_REQUESTS_PER_ENDPOINT : 0;
     const result = await this.redis.eval(
       SAVE_REQUEST_LUA,
-      3,
+      4,
       endpointKey(data.endpoint_id),
       requestsKey(data.endpoint_id),
       seqKey(data.endpoint_id),
+      requestIdsKey(data.endpoint_id),
       data.expected_generation ?? "",
       newExpiresAt.toISOString(),
       String(unixSeconds),
@@ -364,7 +393,7 @@ export class RedisAdapter implements StorageAdapter {
       GET_REQUEST_IDS_LUA,
       2,
       endpointKey(endpointId),
-      requestsKey(endpointId),
+      requestIdsKey(endpointId),
       expectedGeneration ?? "",
       String(limit)
     )) as number[] | null;
@@ -403,14 +432,16 @@ export class RedisAdapter implements StorageAdapter {
     expectedGeneration?: string
   ): Promise<boolean> {
     if (expectedGeneration === undefined) {
+      await this.redis.zremrangebyscore(requestIdsKey(endpointId), requestId, requestId);
       const removed = await this.redis.zremrangebyscore(requestsKey(endpointId), requestId, requestId);
       return removed > 0;
     }
     const result = await this.redis.eval(
       DELETE_REQUEST_LUA,
-      2,
+      3,
       endpointKey(endpointId),
       requestsKey(endpointId),
+      requestIdsKey(endpointId),
       expectedGeneration,
       String(requestId)
     );
@@ -426,9 +457,10 @@ export class RedisAdapter implements StorageAdapter {
   ): Promise<{ deleted: number; clearedUpToId: number }> {
     const result = (await this.redis.eval(
       DELETE_REQUESTS_LUA,
-      2,
+      3,
       endpointKey(endpointId),
       requestsKey(endpointId),
+      requestIdsKey(endpointId),
       expectedGeneration ?? ""
     )) as [number, number];
     if (Number(result[0]) < 0) {
@@ -444,7 +476,11 @@ export class RedisAdapter implements StorageAdapter {
     if (expectedGeneration === undefined) {
       const count = await this.redis.zcard(requestsKey(endpointId));
       // Keep seqKey intact so request IDs remain strictly monotonic for the endpoint's lifetime
-      if (count > 0) await this.redis.del(requestsKey(endpointId));
+      if (count > 0) {
+        await this.redis.del(requestsKey(endpointId), requestIdsKey(endpointId));
+      } else {
+        await this.redis.del(requestIdsKey(endpointId));
+      }
       return count;
     }
     const { deleted } = await this.clearRequests(endpointId, expectedGeneration);
@@ -456,10 +492,24 @@ export class RedisAdapter implements StorageAdapter {
     if (count > MAX_REQUESTS_PER_ENDPOINT) {
       await this.redis.zremrangebyrank(requestsKey(endpointId), 0, count - MAX_REQUESTS_PER_ENDPOINT - 1);
     }
+    const idCount = await this.redis.zcard(requestIdsKey(endpointId));
+    if (idCount > MAX_REQUESTS_PER_ENDPOINT) {
+      await this.redis.zremrangebyrank(
+        requestIdsKey(endpointId),
+        0,
+        idCount - MAX_REQUESTS_PER_ENDPOINT - 1
+      );
+    }
   }
 
   async clearAll(): Promise<void> {
-    const patterns = ["endpoint:*", "requests:*", "request_seq:*"];
+    const patterns = [
+      "endpoint:*",
+      "requests:*",
+      "request_ids:*",
+      "quarantined_requests:*",
+      "request_seq:*",
+    ];
     for (const pattern of patterns) {
       let cursor = "0";
       do {

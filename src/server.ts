@@ -275,10 +275,11 @@ const limiterLastSweep = new WeakMap<
 const subscribers = new Map<string, Set<Subscriber>>();
 const drainingSubscribers = new Set<Subscriber>();
 const deletedGenerations = new Map<string, number>();
-const clearedUpToId = new Map<string, number>();
+const clearedUpToId = new Map<string, { id: number; expiresAt: number }>();
 const generationExpiry = new Map<string, number>();
 const verifiedKeyCache = new Map<string, { expiresAt: number; genKey: string }>();
 let lastCleanup = 0;
+let reclaimingExpired = false;
 
 const encoder = new TextEncoder();
 
@@ -500,35 +501,41 @@ function mapRequest(row: RequestRecord): SerializableRequest {
 }
 
 async function reclaimExpiredGenerations(now = Date.now()): Promise<void> {
-  for (const [genKey] of Array.from(generationExpiry)) {
-    const sepIdx = genKey.indexOf(":");
-    if (sepIdx <= 0) {
-      generationExpiry.delete(genKey);
-      continue;
-    }
-    const endpointId = genKey.slice(0, sepIdx);
-    const generation = genKey.slice(sepIdx + 1);
-
-    // Revalidate against shared storage so both expiry and cross-replica deletions are detected accurately
-    try {
-      const current = await storage.getEndpoint(endpointId);
-      if (current && (current.generation ?? current.created_at) === generation) {
-        const refreshedExpiry = Date.parse(current.expires_at);
-        if (!Number.isNaN(refreshedExpiry) && refreshedExpiry > now) {
-          generationExpiry.set(genKey, refreshedExpiry);
-          continue;
-        }
+  if (reclaimingExpired) return;
+  reclaimingExpired = true;
+  try {
+    for (const [genKey] of Array.from(generationExpiry)) {
+      const sepIdx = genKey.indexOf(":");
+      if (sepIdx <= 0) {
+        generationExpiry.delete(genKey);
+        continue;
       }
-    } catch {
-      // Transient storage error — retry on next cleanup tick rather than falsely closing active streams
-      continue;
-    }
+      const endpointId = genKey.slice(0, sepIdx);
+      const generation = genKey.slice(sepIdx + 1);
 
-    generationExpiry.delete(genKey);
-    clearedUpToId.delete(genKey);
-    invalidateVerifiedKeyCacheForGeneration(genKey);
-    broadcast(endpointId, generation, { type: "endpoint_deleted" }, true);
-    closeSubscribers(endpointId, generation);
+      // Revalidate against shared storage so both expiry and cross-replica deletions are detected accurately
+      try {
+        const current = await storage.getEndpoint(endpointId);
+        if (current && (current.generation ?? current.created_at) === generation) {
+          const refreshedExpiry = Date.parse(current.expires_at);
+          if (!Number.isNaN(refreshedExpiry) && refreshedExpiry > now) {
+            generationExpiry.set(genKey, refreshedExpiry);
+            continue;
+          }
+        }
+      } catch {
+        // Transient storage error — retry on next cleanup tick rather than falsely closing active streams
+        continue;
+      }
+
+      generationExpiry.delete(genKey);
+      clearedUpToId.delete(genKey);
+      invalidateVerifiedKeyCacheForGeneration(genKey);
+      broadcast(endpointId, generation, { type: "endpoint_deleted" }, true);
+      closeSubscribers(endpointId, generation);
+    }
+  } finally {
+    reclaimingExpired = false;
   }
 }
 
@@ -657,6 +664,9 @@ const cleanupTimer = setInterval(() => {
   }
   for (const [genKey, expiresAt] of deletedGenerations) {
     if (now > expiresAt) deletedGenerations.delete(genKey);
+  }
+  for (const [genKey, entry] of clearedUpToId) {
+    if (now >= entry.expiresAt) clearedUpToId.delete(genKey);
   }
   for (const [digest, entry] of verifiedKeyCache) {
     if (now >= entry.expiresAt) verifiedKeyCache.delete(digest);
@@ -817,7 +827,9 @@ async function handleWebhookCapture(
   }
 
   // Skip broadcasting if a concurrent clear already wiped up through this request ID
-  if (row.id > (clearedUpToId.get(genKey) ?? 0)) {
+  const clearWatermark = clearedUpToId.get(genKey);
+  const clearedCutoff = clearWatermark && clearWatermark.expiresAt > Date.now() ? clearWatermark.id : 0;
+  if (row.id > clearedCutoff) {
     const mapped = mapRequest(row);
     const fullEventPayload = { type: "request", request: mapped };
     const serializedSize = encoder.encode(`data: ${JSON.stringify(fullEventPayload)}\n\n`).byteLength;
@@ -962,7 +974,7 @@ function handleSse(
     const hasRemainingForGen =
       (subscribers.get(genKey)?.size ?? 0) > 0 ||
       Array.from(drainingSubscribers).some((s) => s.endpointId === endpointId);
-    if (!hasRemainingForGen && !clearedUpToId.has(genKey)) {
+    if (!hasRemainingForGen) {
       generationExpiry.delete(genKey);
     }
   };
@@ -1282,6 +1294,11 @@ export function createApp() {
 
         set.headers["Cache-Control"] = "no-store";
         const generation = endpoint.generation ?? endpoint.created_at;
+        const expectedGenHeader = headers["x-endpoint-generation"];
+        if (expectedGenHeader && expectedGenHeader !== generation) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
         let rows: RequestRecord[];
         try {
           rows = await storage.getRequests(params.id, 100, generation);
@@ -1345,6 +1362,11 @@ export function createApp() {
 
         set.headers["Cache-Control"] = "no-store";
         const generation = endpoint.generation ?? endpoint.created_at;
+        const expectedGenHeader = headers["x-endpoint-generation"];
+        if (expectedGenHeader && expectedGenHeader !== generation) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
 
         // Bounded batch lookup by comma-separated request IDs (used by compact SSE catch-up)
         if (query.ids) {
@@ -1864,16 +1886,14 @@ export function createApp() {
           }
           throw error;
         }
+        const prevWatermark = clearedUpToId.get(genKey);
         const effectiveCutoff = Math.max(
-          clearedUpToId.get(genKey) ?? 0,
+          prevWatermark && prevWatermark.expiresAt > Date.now() ? prevWatermark.id : 0,
           clearResult.clearedUpToId
         );
         if (effectiveCutoff > 0) {
-          clearedUpToId.set(genKey, effectiveCutoff);
-          generationExpiry.set(
-            genKey,
-            Math.max(generationExpiry.get(genKey) ?? 0, Date.parse(endpoint.expires_at) || Date.now() + EXPIRATION_MS)
-          );
+          // Keep process-local clear watermark briefly (60s) to suppress delayed local broadcasts
+          clearedUpToId.set(genKey, { id: effectiveCutoff, expiresAt: Date.now() + 60_000 });
         }
         if (clearResult.deleted > 0) {
           broadcast(endpoint.id, generation, {

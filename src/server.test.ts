@@ -1170,8 +1170,19 @@ describe("security hardening", () => {
     const meta = await (await __test.handleEndpointMetadata(endpoint.id)).json();
     const ids = meta.requests.map((r: { id: number }) => r.id);
 
+    const staleBatchRes = await appRequest(`/api/endpoints/${endpoint.id}/requests?ids=${ids.join(",")}`, {
+      headers: {
+        "x-access-key": accessKey ?? "",
+        "x-endpoint-generation": "stale-generation",
+      },
+    });
+    expect(staleBatchRes.status).toBe(404);
+
     const batchRes = await appRequest(`/api/endpoints/${endpoint.id}/requests?ids=${ids.join(",")}`, {
-      headers: { "x-access-key": accessKey ?? "" },
+      headers: {
+        "x-access-key": accessKey ?? "",
+        "x-endpoint-generation": endpoint.generation ?? endpoint.created_at,
+      },
     });
     expect(batchRes.status).toBe(200);
     expect(batchRes.headers.get("Cache-Control")).toBe("no-store");

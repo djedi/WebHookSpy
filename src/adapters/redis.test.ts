@@ -274,5 +274,7 @@ describe("RedisAdapter", async () => {
     const upgraded = await adapter.getEndpoint("redisep11");
     expect(upgraded?.generation).toBeTruthy();
     expect(await adapter.getRequestIds("redisep11", 100, upgraded!.generation)).toEqual([]);
+    // Ambiguous legacy captures are preserved in quarantined_requests:{id} rather than permanently deleted
+    expect(await rawRedis.zcard("quarantined_requests:redisep11")).toBe(1);
   });
 });

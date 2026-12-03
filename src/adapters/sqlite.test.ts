@@ -158,9 +158,19 @@ describe("SqliteAdapter", () => {
         );
         rawDb2.close();
 
-        // Upgrade quarantines ambiguous legacy captures on legacy public endpoints and backfills generation
+        // Upgrade quarantines ambiguous legacy captures on legacy public endpoints into quarantined_requests
         const migrated2 = new SqliteAdapter(legacyDbPath);
         expect(await migrated2.getRequests("legacy02")).toHaveLength(0);
+        const verifyDb = new Database(legacyDbPath, { readonly: true });
+        const quarantinedCount = (
+          verifyDb
+            .prepare<{ cnt: number }, string>(
+              "SELECT COUNT(*) AS cnt FROM quarantined_requests WHERE endpoint_id = ?"
+            )
+            .get("legacy02")?.cnt ?? 0
+        );
+        verifyDb.close();
+        expect(quarantinedCount).toBe(2);
         const upgradedEp = await migrated2.getEndpoint("legacy02");
         expect(upgradedEp?.generation).toBeTruthy();
 

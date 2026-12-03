@@ -55,16 +55,46 @@ export class SqliteAdapter implements StorageAdapter {
     } catch {
       // Column already exists
     }
+    this.db.run(
+      `CREATE TABLE IF NOT EXISTS quarantined_requests (
+        id INTEGER NOT NULL,
+        endpoint_id TEXT NOT NULL,
+        method TEXT NOT NULL,
+        headers TEXT NOT NULL,
+        body TEXT,
+        truncated INTEGER DEFAULT 0,
+        query TEXT,
+        created_at TEXT NOT NULL,
+        path TEXT NOT NULL,
+        ip TEXT,
+        quarantined_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );`
+    );
     this.db.run("CREATE INDEX IF NOT EXISTS idx_requests_endpoint ON requests(endpoint_id);");
 
     // One-time upgrade migration for legacy rows lacking generation provenance:
     // - Delete orphaned requests with no parent endpoint.
-    // - Delete legacy unverified requests (generation IS NULL) on legacy public endpoints
-    //   (endpoints.generation IS NULL AND password_hash IS NULL) or predating endpoint creation,
-    //   so legacy protected captures cannot survive on public replacements.
+    // - Quarantine ambiguous legacy requests (generation IS NULL) on legacy public endpoints
+    //   (endpoints.generation IS NULL AND password_hash IS NULL) or predating endpoint creation
+    //   into quarantined_requests for the remainder of their endpoint TTL, then remove from requests.
     // - Backfill generation on legacy endpoints so future restarts never re-trigger this heuristic.
     const migrateLegacy = this.db.transaction(() => {
+      const nowIso = new Date().toISOString();
       this.db.run("DELETE FROM requests WHERE endpoint_id NOT IN (SELECT id FROM endpoints);");
+      this.db.run(
+        `INSERT INTO quarantined_requests
+           (id, endpoint_id, method, headers, body, truncated, query, created_at, path, ip, quarantined_at, expires_at)
+         SELECT r.id, r.endpoint_id, r.method, r.headers, r.body, r.truncated, r.query, r.created_at, r.path, r.ip, ?, e.expires_at
+         FROM requests r
+         JOIN endpoints e ON e.id = r.endpoint_id
+         WHERE r.generation IS NULL
+           AND (
+             r.created_at < e.created_at
+             OR (e.generation IS NULL AND e.password_hash IS NULL)
+           );`,
+        [nowIso]
+      );
       this.db.run(
         `DELETE FROM requests
          WHERE generation IS NULL
@@ -163,6 +193,7 @@ export class SqliteAdapter implements StorageAdapter {
       [isoNow]
     );
     this.db.run("DELETE FROM endpoints WHERE expires_at <= ?", [isoNow]);
+    this.db.run("DELETE FROM quarantined_requests WHERE expires_at <= ?", [isoNow]);
   }
 
   async saveRequest(data: NewRequestData): Promise<RequestRecord> {
@@ -324,5 +355,6 @@ export class SqliteAdapter implements StorageAdapter {
   async clearAll(): Promise<void> {
     this.db.run("DELETE FROM requests");
     this.db.run("DELETE FROM endpoints");
+    this.db.run("DELETE FROM quarantined_requests");
   }
 }

@@ -449,8 +449,8 @@ noindex: true
       loading: true,
       error: "",
       stream: null,
-      hasConnectedOnce: false,
       connectionSeq: 0,
+      reconcileEpoch: 0,
       activeGeneration: null,
       reconciling: false,
       reconcileBuffer: [],
@@ -637,10 +637,8 @@ noindex: true
           } catch {
             // Ignore malformed ready payload
           }
-          if (this.hasConnectedOnce) {
-            this.reconcileAfterReconnect(connSeq);
-          }
-          this.hasConnectedOnce = true;
+          // Always reconcile on ready (including the first connection) to close the gap between initial load and SSE registration
+          this.reconcileAfterReconnect(connSeq);
         });
         this.stream.onmessage = (event) => {
           if (connSeq !== this.connectionSeq || this.endpointDeleted) return;
@@ -650,6 +648,12 @@ noindex: true
             return;
           }
           if (this.reconciling) {
+            if (this.reconcileBuffer.length >= 50) {
+              // Buffer budget exceeded while waiting on snapshot: discard buffered payloads and restart reconciliation
+              this.reconcileBuffer = [];
+              this.reconcileAfterReconnect(connSeq);
+              return;
+            }
             this.reconcileBuffer.push(payload);
             return;
           }
@@ -768,10 +772,14 @@ noindex: true
           }, delayMs);
         };
 
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
         try {
           const response = await fetch(`/api/endpoints/${this.endpointId}/request-ids`, {
             headers: this.authHeaders(),
+            signal: controller.signal,
           });
+          clearTimeout(timeoutId);
           if (this.endpointDeleted || connSeq !== this.connectionSeq) return;
           if (response.status === 404) {
             this.markEndpointDeleted();
@@ -801,6 +809,10 @@ noindex: true
 
           const serverIds = Array.isArray(payload.ids) ? payload.ids : [];
           const retainedSet = new Set(serverIds);
+
+          // Advance reconcile epoch so any in-flight batch started before this snapshot is discarded
+          this.reconcileEpoch++;
+          this.resetPendingQueue();
 
           // Apply authoritative retained ID set to pre-reconnect state
           this.requests = this.requests.filter(
@@ -838,6 +850,7 @@ noindex: true
             this.ensurePendingTimer();
           }
         } catch {
+          clearTimeout(timeoutId);
           scheduleRetry(2000);
         }
       },
@@ -932,13 +945,18 @@ noindex: true
             if (!this.pendingRequestIds.length) break;
 
             const gen = this.clearGeneration;
+            const epoch = this.reconcileEpoch;
             const batchIds = this.pendingRequestIds.splice(0, 10);
             const url = `/api/endpoints/${this.endpointId}/requests?ids=${encodeURIComponent(batchIds.join(","))}`;
 
             let res;
             let payload;
             try {
-              res = await fetch(url, { headers: this.authHeaders() });
+              res = await fetch(url, { headers: this.mutationHeaders() });
+              if (res.status === 404) {
+                this.markEndpointDeleted();
+                break;
+              }
               if (res.status === 429 || res.status === 503) {
                 const retryAfterSec = Math.max(1, parseInt(res.headers.get("Retry-After") || "2", 10) || 2);
                 const retryableIds = [];
@@ -951,7 +969,12 @@ noindex: true
                     this.pendingRetries.delete(id);
                   }
                 }
-                if (retryableIds.length && !this.endpointDeleted && gen === this.clearGeneration) {
+                if (
+                  retryableIds.length &&
+                  !this.endpointDeleted &&
+                  gen === this.clearGeneration &&
+                  epoch === this.reconcileEpoch
+                ) {
                   this.pendingRequestIds.unshift(...retryableIds);
                 }
                 // Always honor Retry-After backoff even if this batch exhausted its retries
@@ -974,14 +997,19 @@ noindex: true
                   this.pendingRetries.delete(id);
                 }
               }
-              if (retryableIds.length && !this.endpointDeleted && gen === this.clearGeneration) {
+              if (
+                retryableIds.length &&
+                !this.endpointDeleted &&
+                gen === this.clearGeneration &&
+                epoch === this.reconcileEpoch
+              ) {
                 this.pendingRequestIds.unshift(...retryableIds);
               }
               this.schedulePendingRetryAfter(2000);
               break;
             }
 
-            if (this.endpointDeleted || gen !== this.clearGeneration) continue;
+            if (this.endpointDeleted || gen !== this.clearGeneration || epoch !== this.reconcileEpoch) continue;
             const returnedItems = Array.isArray(payload) ? payload : [];
             const returnedIds = new Set(returnedItems.map((item) => item.id));
             const batchTruncated = res.headers.get("X-Batch-Truncated") === "true";
