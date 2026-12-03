@@ -4,6 +4,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { SqliteAdapter } from "./sqlite";
+import { EndpointMissingError } from "../storage";
 
 const makeAdapter = () => new SqliteAdapter(":memory:");
 
@@ -150,6 +151,22 @@ describe("SqliteAdapter", () => {
       } finally {
         fs.rmSync(legacyDir, { recursive: true, force: true });
       }
+    });
+
+    it("rejects stale saveRequest when endpoint is deleted and recreated in the same millisecond", async () => {
+      const first = await adapter.createEndpoint("ep05c", null);
+      await adapter.deleteEndpoint("ep05c");
+      const replacement = await adapter.createEndpoint("ep05c", null);
+      expect(replacement.generation).not.toBe(first.generation);
+
+      await expect(
+        adapter.saveRequest({
+          ...makeRequestData("ep05c"),
+          expected_generation: first.generation,
+        })
+      ).rejects.toBeInstanceOf(EndpointMissingError);
+
+      expect((await adapter.getRequests("ep05c")).length).toBe(0);
     });
   });
 

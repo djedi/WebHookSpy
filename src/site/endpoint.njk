@@ -456,6 +456,10 @@ noindex: true
       accessKeyInput: "",
       accessKey: urlKey || storedKey || "",
       initialPayload: null,
+      pendingRequestIds: [],
+      fetchingPending: false,
+      deletedRequestIds: new Set(),
+      clearGeneration: 0,
       clearingRequests: false,
       deletingRequestId: null,
       deletingEndpoint: false,
@@ -598,31 +602,35 @@ noindex: true
               this.selectedRequest = this.requests.find((request) => request.id === selectedId) || this.requests[0] || null;
             }
           } else if (payload.type === "request_available") {
-            const selectedId = this.selectedRequest?.id;
-            fetch(`/api/endpoints/${this.endpointId}`, { headers: this.authHeaders() })
-              .then((res) => (res.ok ? res.json() : null))
-              .then((data) => {
-                if (!data) return;
-                this.requests = data.requests || [];
-                if (!selectedId) {
-                  this.selectedRequest = this.requests[0] || null;
-                } else {
-                  this.selectedRequest =
-                    this.requests.find((request) => request.id === selectedId) || this.requests[0] || null;
-                }
-              })
-              .catch(() => {});
+            if (payload.requestId == null) return;
+            const reqId = payload.requestId;
+            if (
+              !this.deletedRequestIds.has(reqId) &&
+              !this.requests.some((r) => r.id === reqId) &&
+              !this.pendingRequestIds.includes(reqId)
+            ) {
+              this.pendingRequestIds.push(reqId);
+              this.drainPendingRequests();
+            }
           } else if (payload.type === "request_deleted") {
             if (payload.requestId == null) return;
+            this.deletedRequestIds.add(payload.requestId);
+            this.pendingRequestIds = this.pendingRequestIds.filter((id) => id !== payload.requestId);
             this.requests = this.requests.filter((request) => request.id !== payload.requestId);
             if (this.selectedRequest?.id === payload.requestId) {
               this.selectedRequest = this.requests[0] || null;
             }
           } else if (payload.type === "requests_cleared") {
+            this.clearGeneration++;
+            this.pendingRequestIds = [];
+            this.deletedRequestIds.clear();
             this.requests = [];
             this.selectedRequest = null;
           } else if (payload.type === "endpoint_deleted") {
             this.endpointDeleted = true;
+            this.clearGeneration++;
+            this.pendingRequestIds = [];
+            this.deletedRequestIds.clear();
             this.requests = [];
             this.selectedRequest = null;
             this.error = "This endpoint has been deleted.";
@@ -636,6 +644,51 @@ noindex: true
           if (this.endpointDeleted) return;
           setTimeout(() => this.subscribe(), 1500);
         };
+      },
+      async drainPendingRequests(retryCount = 0) {
+        if (this.fetchingPending || this.endpointDeleted || !this.pendingRequestIds.length) return;
+        this.fetchingPending = true;
+        try {
+          while (this.pendingRequestIds.length && !this.endpointDeleted) {
+            const requestId = this.pendingRequestIds.shift();
+            if (this.deletedRequestIds.has(requestId) || this.requests.some((r) => r.id === requestId)) {
+              continue;
+            }
+            const gen = this.clearGeneration;
+            const res = await fetch(`/api/endpoints/${this.endpointId}/requests/${requestId}`, {
+              headers: this.authHeaders(),
+            });
+            if (res.status === 429 || res.status === 503) {
+              if (retryCount < 3 && !this.endpointDeleted && gen === this.clearGeneration) {
+                this.pendingRequestIds.unshift(requestId);
+                const retryAfterSec = Math.max(1, parseInt(res.headers.get("Retry-After") || "2", 10) || 2);
+                setTimeout(() => this.drainPendingRequests(retryCount + 1), retryAfterSec * 1000);
+              }
+              return;
+            }
+            if (!res.ok) continue;
+            const request = await res.json();
+            if (this.endpointDeleted || gen !== this.clearGeneration || this.deletedRequestIds.has(request.id)) {
+              continue;
+            }
+            if (!this.requests.some((r) => r.id === request.id)) {
+              const selectedId = this.selectedRequest?.id;
+              this.requests = [request, ...this.requests]
+                .sort((a, b) => b.id - a.id)
+                .slice(0, 100);
+              if (!selectedId || selectedId === request.id) {
+                this.selectedRequest = this.requests[0] || null;
+              } else {
+                this.selectedRequest =
+                  this.requests.find((entry) => entry.id === selectedId) || this.requests[0] || null;
+              }
+            }
+          }
+        } catch {
+          // Ignore transient fetch errors
+        } finally {
+          this.fetchingPending = false;
+        }
       },
       humanTime(value) {
         const date = new Date(value);

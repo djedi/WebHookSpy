@@ -207,6 +207,8 @@ services:
   webhookspy:
     image: xhenxhe/webhookspy:latest
     container_name: webhookspy
+    environment:
+      - TRUSTED_PROXIES=private
     volumes:
       - webhookspy-data:/app/data
     restart: unless-stopped

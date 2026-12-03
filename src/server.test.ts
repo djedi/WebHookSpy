@@ -10,6 +10,7 @@ import {
   generateAccessKey,
   isValidEndpointId,
   rateLimitResponse,
+  resolveClientIp,
   __test,
 } from "./server";
 
@@ -838,6 +839,106 @@ describe("security hardening", () => {
     }
     const results = await Promise.all(jobs);
     expect(results).toHaveLength(20);
+  });
+
+  it("transfers password-op slots directly to waiters without exceeding concurrency cap on new arrivals", async () => {
+    let running = 0;
+    let maxRunning = 0;
+    const releases: Array<() => void> = [];
+
+    const startJob = () =>
+      __test.runPasswordOp(
+        () =>
+          new Promise<void>((resolve) => {
+            running++;
+            if (running > maxRunning) maxRunning = running;
+            releases.push(() => {
+              running--;
+              resolve();
+            });
+          })
+      );
+
+    // Fill all 4 active slots + 1 queued waiter
+    const jobs = [startJob(), startJob(), startJob(), startJob(), startJob()];
+    expect(maxRunning).toBe(4);
+
+    // Release one active job and immediately submit a new arrival during handoff
+    releases.shift()!();
+    jobs.push(startJob());
+
+    while (releases.length > 0) {
+      releases.shift()!();
+      await Promise.resolve();
+    }
+    await Promise.all(jobs);
+    expect(maxRunning).toBe(4);
+  });
+
+  it("fetches a single captured request by ID with access-key enforcement and no-store caching", async () => {
+    const { endpoint, accessKey } = await __test.createEndpoint({ secure: true });
+    await appRequest(`/${endpoint.id}`, { method: "POST", body: "single-payload" });
+    const meta = await (await __test.handleEndpointMetadata(endpoint.id)).json();
+    const requestId = meta.requests[0].id;
+
+    const unauthorized = await appRequest(`/api/endpoints/${endpoint.id}/requests/${requestId}`);
+    expect(unauthorized.status).toBe(401);
+
+    const authorized = await appRequest(`/api/endpoints/${endpoint.id}/requests/${requestId}`, {
+      headers: { "x-access-key": accessKey ?? "" },
+    });
+    expect(authorized.status).toBe(200);
+    expect(authorized.headers.get("Cache-Control")).toBe("no-store");
+    const payload = await authorized.json();
+    expect(payload.id).toBe(requestId);
+    expect(payload.body).toBe("single-payload");
+
+    const missing = await appRequest(`/api/endpoints/${endpoint.id}/requests/999999`, {
+      headers: { "x-access-key": accessKey ?? "" },
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it("resolves client IPs from forwarded headers only for explicitly trusted proxies", () => {
+    const spoofedReq = new Request("http://localhost/api/endpoints", {
+      headers: { "x-forwarded-for": "198.51.100.77, 203.0.113.10" },
+    });
+    // Untrusted socket IP: ignore X-Forwarded-For completely
+    expect(resolveClientIp(spoofedReq, "192.0.2.5", "")).toBe("192.0.2.5");
+    expect(resolveClientIp(spoofedReq, "192.0.2.5", "private")).toBe("192.0.2.5");
+
+    // Trusted Caddy container on Docker private bridge: take rightmost untrusted hop (203.0.113.10)
+    expect(resolveClientIp(spoofedReq, "172.18.0.2", "private")).toBe("203.0.113.10");
+
+    // Multiple trusted hops: walk right-to-left past trusted proxies
+    const chainedReq = new Request("http://localhost/api/endpoints", {
+      headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.42, 172.18.0.3" },
+    });
+    expect(resolveClientIp(chainedReq, "172.18.0.2", "private")).toBe("203.0.113.42");
+  });
+
+  it("enforces global SSE byte budget across multiple streams without leaking timers on initial abort", async () => {
+    const { endpoint } = await __test.createEndpoint();
+    // Stream 1 buffers ~180 bytes of a 200-byte global budget
+    const stream1 = __test.handleSse(endpoint.id, 1024, 200);
+    __test.broadcast(endpoint.id, { type: "request", payload: "a".repeat(130) });
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+
+    // Stream 2's initial ready event pushes total buffered bytes over 200 -> aborts immediately
+    const stream2 = __test.handleSse(endpoint.id, 1024, 200);
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(1);
+    const reader2 = stream2.body!.getReader();
+    await expect(reader2.read()).rejects.toThrow("SSE buffer limit exceeded");
+
+    await stream1.body?.cancel();
+    expect(__test.getSubscriberCount(endpoint.id)).toBe(0);
+  });
+
+  it("serves inspector page with Referrer-Policy: no-referrer", async () => {
+    const { endpoint } = await __test.createEndpoint({ secure: true });
+    const response = await appRequest(`/inspect/${endpoint.id}`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
   });
 
   it("returns 404 cleanly if an endpoint is deleted mid-upload during streaming capture", async () => {

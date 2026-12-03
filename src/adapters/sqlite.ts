@@ -19,11 +19,17 @@ export class SqliteAdapter implements StorageAdapter {
         id TEXT PRIMARY KEY,
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
-        password_hash TEXT
+        password_hash TEXT,
+        generation TEXT
       );`
     );
     try {
       this.db.run("ALTER TABLE endpoints ADD COLUMN password_hash TEXT");
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.run("ALTER TABLE endpoints ADD COLUMN generation TEXT");
     } catch {
       // Column already exists
     }
@@ -49,18 +55,25 @@ export class SqliteAdapter implements StorageAdapter {
 
   async getEndpoint(id: string): Promise<EndpointRow | undefined> {
     const stmt = this.db.prepare<EndpointRow, string>("SELECT * FROM endpoints WHERE id = ? LIMIT 1");
-    return (stmt.get(id) as EndpointRow | null) ?? undefined;
+    const row = (stmt.get(id) as EndpointRow | null) ?? undefined;
+    if (!row) return undefined;
+    return {
+      ...row,
+      generation: row.generation ?? row.created_at,
+    };
   }
 
   async createEndpoint(id: string, passwordHash: string | null): Promise<EndpointRow> {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + EXPIRATION_MS);
+    const generation = crypto.randomUUID();
     this.db.run(
-      "INSERT INTO endpoints (id, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?)",
+      "INSERT INTO endpoints (id, created_at, expires_at, password_hash, generation) VALUES (?, ?, ?, ?, ?)",
       id,
       now.toISOString(),
       expiresAt.toISOString(),
-      passwordHash
+      passwordHash,
+      generation
     );
     return (await this.getEndpoint(id))!;
   }
@@ -86,11 +99,14 @@ export class SqliteAdapter implements StorageAdapter {
 
   async saveRequest(data: NewRequestData): Promise<RequestRecord> {
     const insertTx = this.db.transaction(() => {
-      if (data.expected_created_at !== undefined) {
+      if (data.expected_generation !== undefined) {
         const existing = this.db
-          .prepare<{ created_at: string }, string>("SELECT created_at FROM endpoints WHERE id = ? LIMIT 1")
+          .prepare<{ created_at: string; generation: string | null }, string>(
+            "SELECT created_at, generation FROM endpoints WHERE id = ? LIMIT 1"
+          )
           .get(data.endpoint_id);
-        if (!existing || existing.created_at !== data.expected_created_at) {
+        const currentGeneration = existing ? (existing.generation ?? existing.created_at) : undefined;
+        if (!existing || currentGeneration !== data.expected_generation) {
           throw new EndpointMissingError(data.endpoint_id);
         }
       }

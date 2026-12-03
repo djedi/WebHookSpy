@@ -8,11 +8,15 @@ const requestsKey = (id: string) => `requests:${id}`;
 const seqKey = (id: string) => `request_seq:${id}`;
 
 const SAVE_REQUEST_LUA = `
-local current = redis.call('HGET', KEYS[1], 'created_at')
-if not current then
+local created = redis.call('HGET', KEYS[1], 'created_at')
+if not created then
   return nil
 end
-if ARGV[1] ~= '' and current ~= ARGV[1] then
+local gen = redis.call('HGET', KEYS[1], 'generation')
+if not gen or gen == '' then
+  gen = created
+end
+if ARGV[1] ~= '' and gen ~= ARGV[1] then
   return nil
 end
 local id = redis.call('INCR', KEYS[3])
@@ -54,6 +58,7 @@ export class RedisAdapter implements StorageAdapter {
       created_at: data.created_at,
       expires_at: data.expires_at,
       password_hash: data.password_hash || null,
+      generation: data.generation || data.created_at,
     };
   }
 
@@ -61,12 +66,14 @@ export class RedisAdapter implements StorageAdapter {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + EXPIRATION_MS);
     const unixSeconds = Math.floor(expiresAt.getTime() / 1000);
+    const generation = crypto.randomUUID();
 
     await this.redis.hset(endpointKey(id), {
       id,
       created_at: now.toISOString(),
       expires_at: expiresAt.toISOString(),
       password_hash: passwordHash ?? "",
+      generation,
     });
     await this.redis.expireat(endpointKey(id), unixSeconds);
 
@@ -75,6 +82,7 @@ export class RedisAdapter implements StorageAdapter {
       created_at: now.toISOString(),
       expires_at: expiresAt.toISOString(),
       password_hash: passwordHash,
+      generation,
     };
   }
 
@@ -123,7 +131,7 @@ export class RedisAdapter implements StorageAdapter {
       endpointKey(data.endpoint_id),
       requestsKey(data.endpoint_id),
       seqKey(data.endpoint_id),
-      data.expected_created_at ?? "",
+      data.expected_generation ?? "",
       newExpiresAt.toISOString(),
       String(unixSeconds),
       jsonSuffix

@@ -9,6 +9,7 @@ export type EndpointRow = {
   created_at: string;
   expires_at: string;
   password_hash: string | null;
+  generation?: string;
 };
 
 export type RequestRecord = {
@@ -41,7 +42,7 @@ export type NewRequestData = {
   created_at: string;
   path: string;
   ip: string | null;
-  expected_created_at?: string;
+  expected_generation?: string;
 };
 
 export interface StorageAdapter {

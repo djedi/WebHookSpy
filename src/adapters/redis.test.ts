@@ -109,7 +109,7 @@ describe("RedisAdapter", async () => {
         created_at: new Date().toISOString(),
         path: "/redisep07",
         ip: null,
-        expected_created_at: ep.created_at,
+        expected_generation: ep.generation,
       })
     ).rejects.toBeInstanceOf(EndpointMissingError);
 
@@ -119,5 +119,24 @@ describe("RedisAdapter", async () => {
     // refreshExpiration on a deleted endpoint must not recreate a partial hash
     await adapter.refreshExpiration("redisep07");
     expect(await adapter.getEndpoint("redisep07")).toBeUndefined();
+
+    // Recreating in the same millisecond assigns a distinct generation and rejects old generation writes
+    const replacement = await adapter.createEndpoint("redisep07", null);
+    expect(replacement.generation).not.toBe(ep.generation);
+    await expect(
+      adapter.saveRequest({
+        endpoint_id: "redisep07",
+        method: "POST",
+        headers: "{}",
+        body: "stale-after-recreate",
+        truncated: false,
+        query: null,
+        created_at: new Date().toISOString(),
+        path: "/redisep07",
+        ip: null,
+        expected_generation: ep.generation,
+      })
+    ).rejects.toBeInstanceOf(EndpointMissingError);
+    expect(await adapter.getRequests("redisep07")).toHaveLength(0);
   });
 });

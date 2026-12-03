@@ -67,22 +67,108 @@ class PasswordQueueFullError extends Error {
 }
 
 async function runPasswordOp<T>(fn: () => Promise<T>): Promise<T> {
-  if (activePasswordOps >= MAX_CONCURRENT_PASSWORD_OPS) {
+  if (activePasswordOps < MAX_CONCURRENT_PASSWORD_OPS) {
+    activePasswordOps++;
+  } else {
     if (passwordOpQueue.length >= MAX_QUEUED_PASSWORD_OPS) {
       throw new PasswordQueueFullError();
     }
+    // Slot is transferred directly from the finishing operation to this waiter
     await new Promise<void>((resolve) => {
       passwordOpQueue.push(resolve);
     });
   }
-  activePasswordOps++;
   try {
     return await fn();
   } finally {
-    activePasswordOps--;
     const next = passwordOpQueue.shift();
-    if (next) next();
+    if (next) {
+      next();
+    } else {
+      activePasswordOps--;
+    }
   }
+}
+
+function normalizeIp(ip: string): string {
+  const trimmed = ip.trim();
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
+}
+
+function isLoopbackIp(ip: string): boolean {
+  const normalized = normalizeIp(ip);
+  return normalized === "::1" || normalized === "127.0.0.1" || normalized.startsWith("127.");
+}
+
+function isPrivateIp(ip: string): boolean {
+  const normalized = normalizeIp(ip);
+  if (isLoopbackIp(normalized)) return true;
+  if (normalized.startsWith("10.")) return true;
+  if (normalized.startsWith("192.168.")) return true;
+  const parts = normalized.split(".");
+  if (parts.length === 4 && parts[0] === "172") {
+    const second = Number(parts[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  const lower = normalized.toLowerCase();
+  return lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:");
+}
+
+function parseTrustedProxies(raw: string | undefined): Set<string> {
+  const result = new Set<string>();
+  if (!raw) return result;
+  for (const token of raw.split(",")) {
+    const trimmed = token.trim().toLowerCase();
+    if (trimmed) result.add(trimmed);
+  }
+  return result;
+}
+
+function isTrustedProxy(ip: string, trusted: Set<string>): boolean {
+  if (trusted.size === 0) return false;
+  const normalized = normalizeIp(ip).toLowerCase();
+  if (trusted.has(normalized)) return true;
+  if (trusted.has("loopback") && isLoopbackIp(normalized)) return true;
+  if (trusted.has("private") && isPrivateIp(normalized)) return true;
+  return false;
+}
+
+export function resolveClientIp(
+  request: Request,
+  socketIp: string | null | undefined,
+  trustedProxiesRaw = process.env.TRUSTED_PROXIES
+): string {
+  if (!socketIp) return "unknown";
+  const normalizedSocket = normalizeIp(socketIp);
+  const trusted = parseTrustedProxies(trustedProxiesRaw);
+  if (!isTrustedProxy(normalizedSocket, trusted)) {
+    return normalizedSocket;
+  }
+
+  const forwardedFor = request.headers.get("x-forwarded-for");
+  if (forwardedFor) {
+    const hops = forwardedFor
+      .split(",")
+      .map((entry) => normalizeIp(entry))
+      .filter(Boolean);
+    // Walk right-to-left and stop at the first hop not in our trusted proxy set
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (!isTrustedProxy(hops[i], trusted)) {
+        return hops[i];
+      }
+    }
+    if (hops.length > 0) return hops[0];
+  }
+
+  const realIp = request.headers.get("x-real-ip");
+  if (realIp?.trim()) {
+    return normalizeIp(realIp);
+  }
+
+  return normalizedSocket;
 }
 
 // Rate limiting stores
@@ -500,7 +586,7 @@ async function handleWebhookCapture(
       created_at: now,
       path: url.pathname + url.search,
       ip: clientIp,
-      expected_created_at: endpoint.created_at,
+      expected_generation: endpoint.generation ?? endpoint.created_at,
     });
   } catch (error) {
     if (error instanceof EndpointMissingError) {
@@ -687,9 +773,11 @@ function handleSse(
         };
         addSubscriber(endpointId, subscriber);
         send(`event: ready\ndata: {}\n\n`);
-        heartbeat = setInterval(() => {
-          send(":keep-alive\n\n");
-        }, 15_000);
+        if (!closed) {
+          heartbeat = setInterval(() => {
+            send(":keep-alive\n\n");
+          }, 15_000);
+        }
       },
       cancel() {
         closed = true;
@@ -805,12 +893,14 @@ export function createApp() {
           response.headers.get("Content-Type")?.includes("text/event-stream"));
       if (isEventStream) return response;
       for (const [key, value] of Object.entries(securityHeaders)) {
-        set.headers[key] = value;
+        if (!set.headers[key]) {
+          set.headers[key] = value;
+        }
       }
       return response;
     })
     .derive(({ request, server }) => ({
-      clientIp: server?.requestIP(request)?.address ?? "unknown",
+      clientIp: resolveClientIp(request, server?.requestIP(request)?.address),
     }))
 
     // === API Routes ===
@@ -1056,6 +1146,60 @@ export function createApp() {
             400: { description: "Invalid endpoint ID format" },
             401: { description: "Access key required for protected endpoint" },
             404: { description: "Endpoint not found" },
+          },
+        },
+      }
+    )
+
+    .get(
+      "/api/endpoints/:id/requests/:requestId",
+      async ({ params, query, headers, clientIp, set }) => {
+        if (!isValidEndpointId(params.id)) {
+          set.status = 400;
+          return { error: "Invalid endpoint ID" };
+        }
+        const endpoint = await storage.getEndpoint(params.id);
+        if (!endpoint) {
+          set.status = 404;
+          return { error: "Endpoint not found" };
+        }
+
+        const authError = await verifyEndpointAccess(
+          endpoint,
+          query.key,
+          headers["x-access-key"],
+          clientIp,
+          set
+        );
+        if (authError) return authError;
+
+        const requestId = Number(params.requestId);
+        const requestRow = await storage.getRequest(endpoint.id, requestId);
+        if (!requestRow) {
+          set.status = 404;
+          return { error: "Request not found" };
+        }
+
+        set.headers["Cache-Control"] = "no-store";
+        return mapRequest(requestRow);
+      },
+      {
+        params: t.Object({
+          id: t.String({ pattern: "^[a-f0-9]{32}$", description: "32-character hex endpoint ID" }),
+          requestId: t.String({ pattern: "^[0-9]+$", description: "Numeric request identifier" }),
+        }),
+        query: t.Object({
+          key: t.Optional(t.String({ description: "Access key for protected endpoints" })),
+        }),
+        detail: {
+          tags: ["endpoints"],
+          summary: "Get a single captured request by ID",
+          description: "Retrieves a single captured webhook request by its numeric ID.",
+          responses: {
+            200: { description: "Captured request details" },
+            400: { description: "Invalid endpoint ID format" },
+            401: { description: "Access key required for protected endpoint" },
+            404: { description: "Endpoint or request not found" },
           },
         },
       }
@@ -1335,6 +1479,7 @@ export function createApp() {
           return "Inspector unavailable. Run `bun run build` first.";
         }
         set.headers["Content-Type"] = "text/html; charset=utf-8";
+        set.headers["Referrer-Policy"] = "no-referrer";
         return file;
       },
       {
